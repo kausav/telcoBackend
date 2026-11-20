@@ -9,6 +9,10 @@ What is served (all of it public: the page has to load before it can send a toke
   * ``/source``            the UI again, for deployments where a load balancer or a bookmark opens the app under that address;
                            the list is ``UI_PAGE_PATHS`` (comma-separated, default ``/source``). A path that already belongs
                            to an API route is never taken over.
+  * ``/workspace``         the UI's own pages (the workspace and its steps, e.g. ``/workspace/schema``): the page is a single-page app
+    ``/workspace/...``     with one address per step, so opening or reloading such an address must give the app, not a 404. The
+                           list is ``UI_APP_ROUTES`` (comma-separated, default ``/workspace``); each entry covers itself and
+                           everything below it. Only GET, and an entry that already belongs to an API route is never taken over.
   * ``/<file>``            each file at the top level of the folder (favicon, logo, ...), found once at start-up
   * ``/runtime-config.js`` settings for the page, read from the environment at request time, so they can differ per environment
                            without rebuilding the image: every ``VITE_*`` variable of the running service, e.g.
@@ -46,11 +50,12 @@ _SECURITY_HEADERS = {
 
 _top_level: set[str] = set()      # "/favicon.svg" and so on, filled by mount_ui
 _pages: set[str] = set()          # extra addresses that show the UI ("/source"), filled by mount_ui
+_app_routes: set[str] = set()     # prefixes of the UI's own pages ("/workspace" and everything below it), filled by mount_ui
 
 
-def _page_paths() -> list[str]:
-    raw = os.getenv("UI_PAGE_PATHS")
-    items = ["/source"] if raw is None else [x.strip() for x in raw.split(",")]
+def _path_list(env_name: str, default: str) -> list[str]:
+    raw = os.getenv(env_name)
+    items = [default] if raw is None else [x.strip() for x in raw.split(",")]
     paths = []
     for item in items:
         path = "/" + item.strip("/") if item.strip("/") else ""
@@ -59,15 +64,24 @@ def _page_paths() -> list[str]:
     return paths
 
 
+def _page_paths() -> list[str]:
+    return _path_list("UI_PAGE_PATHS", "/source")
+
+
+def _app_route_paths() -> list[str]:
+    return _path_list("UI_APP_ROUTES", "/workspace")
+
+
 def available() -> bool:
     return (UI_DIR / "index.html").is_file()
 
 
 def is_ui_path(path: str) -> bool:
     """True for the addresses that serve the page itself, which need no token. Always False when no UI is installed."""
-    if not _top_level and not _pages and not available():
+    if not _top_level and not _pages and not _app_routes and not available():
         return False
-    return path == CONFIG_PATH or path in _top_level or path in _pages or path.startswith(ASSETS_PREFIX + "/")
+    return (path == CONFIG_PATH or path in _top_level or path in _pages or path.startswith(ASSETS_PREFIX + "/")
+            or any(path == route or path.startswith(route + "/") for route in _app_routes))
 
 
 def wants_html(request: Request) -> bool:
@@ -133,10 +147,23 @@ def mount_ui(app: FastAPI) -> bool:
         _pages.add(path)
         app.add_api_route(path, lambda: index_response(), methods=["GET"], include_in_schema=False)
 
+    for route in _app_route_paths():
+        if route in taken or route == CONFIG_PATH or route == ASSETS_PREFIX or route.startswith(ASSETS_PREFIX + "/"):
+            logger.warning("UI_APP_ROUTES: %s already belongs to another route, not serving the UI there", route)
+            continue
+        _app_routes.add(route)
+        app.add_api_route(route, lambda: index_response(), methods=["GET"], include_in_schema=False)
+        app.add_api_route(route + "/{page:path}", _app_page, methods=["GET"], include_in_schema=False)
+
     if "VITE_API_TOKEN" not in runtime_settings():
         logger.warning("No VITE_API_TOKEN (or UI_API_TOKEN) is set: the page will not send a token, so it only works while API authentication is off")
     logger.info("Serving the web UI from %s (%d top-level file(s))", UI_DIR, len(_top_level))
     return True
+
+
+def _app_page(page: str) -> Response:
+    """Any address below a UI route (``/workspace/schema``): the app, which reads the address and shows the right step."""
+    return index_response()
 
 
 def _file_endpoint(path: Path):

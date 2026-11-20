@@ -57,6 +57,7 @@ def samples():
 
 
 os.environ["UI_PAGE_PATHS"] = "/source, /taken, /app"
+os.environ["UI_APP_ROUTES"] = "/workspace, /taken, /deep"
 assert ui.mount_ui(app)
 app.middleware("http")(auth.api_token_middleware)
 from core.path_prefix import StripPrefixMiddleware, normalise    # noqa: E402
@@ -108,8 +109,18 @@ check("an API route listed in UI_PAGE_PATHS is NOT taken over (still needs a tok
 check("...and still works with a token", client.get("/taken", headers=BEARER).json(), {"api": True})
 check("is_ui_path knows /app but not /taken", (ui.is_ui_path("/app"), ui.is_ui_path("/taken")), (True, False))
 check("path list parsing", (ui._page_paths(), os.environ.pop("UI_PAGE_PATHS") is not None, ui._page_paths()), (["/source", "/taken", "/app"], True, ["/source"]))
+# ---- the UI's own pages: /workspace and everything below it give the app (opened or reloaded at an address of its own) ----
+check("app route: /workspace shows the UI without a token", (client.get("/workspace").status_code, "<title>ui</title>" in client.get("/workspace").text), (200, True))
+check("app route: a step address shows the UI, whatever the Accept header", (client.get("/workspace/schema").status_code, "<title>ui</title>" in client.get("/workspace/schema").text), (200, True))
+check("app route: deeper addresses too", client.get("/deep/a/b/c").status_code, 200)
+check("app route: the page is not cached", client.get("/workspace/generate").headers.get("cache-control"), "no-cache")
+check("app route: an API route listed in UI_APP_ROUTES is NOT taken over", client.get("/taken").status_code, 401)
+check("app route: only GET shows the page", client.post("/workspace/schema").status_code, 405)
+check("app route: is_ui_path covers the route and below, not look-alikes", [ui.is_ui_path(x) for x in ("/workspace", "/workspace/schema", "/deep/x", "/workspacefoo", "/taken")], [True, True, True, False, False])
+check("app route: list parsing", (ui._app_route_paths(), os.environ.pop("UI_APP_ROUTES") is not None, ui._app_route_paths()), (["/workspace", "/taken", "/deep"], True, ["/workspace"]))
 # ---- the app served under a path prefix by a shared load balancer (URL_PREFIX=/source) ----
 check("prefix: page at /source/", client.get("/source/", headers=HTML).text.count("<title>ui</title>"), 1)
+check("prefix: a step address under the prefix shows the UI", client.get("/source/workspace/schema").text.count("<title>ui</title>"), 1)
 check("prefix: assets under /source/assets", client.get("/source/assets/app-123.css").status_code, 200)
 check("prefix: /source/runtime-config.js", client.get("/source/runtime-config.js").status_code, 200)
 check("prefix: top-level file", client.get("/source/favicon.svg").status_code, 200)
