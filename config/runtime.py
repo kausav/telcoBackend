@@ -1,7 +1,7 @@
 """Application settings.
 
 The environment supplies only the four values in ``config.constants`` (GEMINI_API_KEY, MONGODB_URI, MONGODB_DB_NAME,
-API_STATIC_TOKENS); every other setting is a constant in ``config.constants`` and is re-exported here under the same names.
+JWT_SECRET); every other setting is a constant in ``config.constants`` and is re-exported here under the same names.
 Industry/domain standards are stored exclusively in MongoDB; this module has no filesystem standards directory.
 """
 from __future__ import annotations
@@ -34,12 +34,17 @@ except OSError as exc:
 
 CORS_ALLOW_ORIGINS = list(_c.CORS_ALLOW_ORIGINS)
 
-# Static API token(s) from the environment (API_STATIC_TOKENS), comma-separated so a token can be rotated without downtime. Callers send
-# "Authorization: Bearer <token>" or "X-API-Key: <token>". Unset: authentication stays ON and no token is accepted (every protected
-# request is refused until the variable is set). "off" switches authentication off (local development only).
-_raw_tokens = os.getenv("API_STATIC_TOKENS", "").strip()
-API_AUTH_DISABLED = _raw_tokens.lower() in {"off", "none", "disabled"}
-API_STATIC_TOKENS = [] if API_AUTH_DISABLED else [t.strip() for t in _raw_tokens.split(",") if t.strip()]
+# Session-token verification. The ModelOS platform signs a JWT (HS256) for the signed-in user and sends it with the user to this service;
+# JWT_SECRET is the shared signing secret. Unset: authentication stays ON and no token can be verified (every protected request is
+# refused until the variable is set). "off" switches authentication off (local development only).
+_raw_secret = os.getenv("JWT_SECRET", "").strip()
+API_AUTH_DISABLED = _raw_secret.lower() in {"off", "none", "disabled"}
+JWT_SECRET = "" if API_AUTH_DISABLED else _raw_secret
+JWT_ALGORITHMS = tuple(_c.JWT_ALGORITHMS)
+JWT_USER_ID_CLAIM = _c.JWT_USER_ID_CLAIM
+JWT_EMAIL_CLAIM = _c.JWT_EMAIL_CLAIM
+JWT_LEEWAY_SECONDS = _c.JWT_LEEWAY_SECONDS
+JWT_MIN_SECRET_BYTES = _c.JWT_MIN_SECRET_BYTES
 API_AUTH_PUBLIC_PATHS = tuple(_c.API_AUTH_PUBLIC_PATHS)
 API_AUTH_PROTECT_DOCS = _c.API_AUTH_PROTECT_DOCS
 

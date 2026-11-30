@@ -14,7 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field, ConfigDict
 from typing import Literal
 
-from core.observability import TraceContextMiddleware, bind, configure_logging, log_startup_banner
+from core.observability import TraceContextMiddleware, bind, configure_logging, current_request_id, log_startup_banner
 
 configure_logging()      # before the rest of the app is imported, so even start-up messages are structured and carry the trace fields
 
@@ -83,7 +83,7 @@ def _clean_dict(d: dict) -> dict:
 
 from core.path_prefix import StripPrefixMiddleware
 from core.ui_static import mount_ui, serve_index_if_browser
-from core.api_auth import api_token_middleware, log_startup as log_auth_startup, openapi_security
+from core.api_auth import api_token_middleware, current_user, enabled as auth_enabled, log_startup as log_auth_startup, openapi_security
 from core.error_handlers import (
     http_exception_handler,
     request_validation_exception_handler,
@@ -93,6 +93,13 @@ from core.error_handlers import (
 from core.errors import ErrorResponse, LLMUpstreamError
 
 logger = logging.getLogger(__name__)
+
+
+def _spec_not_ready_message(phase: str, retry_after: int) -> str:
+    """Fixed wording for "the scenario's design is still running" (built here, never from the exception text)."""
+    verb = "refined" if phase == "refining" else "designed"
+    return (f"The generation spec for this scenario is still being {verb}. Retry in about {retry_after} seconds; "
+            "the work continues in the background.")
 
 
 @asynccontextmanager
@@ -197,7 +204,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ALLOW_ORIGINS,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization", "X-API-Key", "X-Request-ID"],
+    allow_headers=["Content-Type", "Authorization", "X-Request-ID"],
     expose_headers=["X-Request-ID", "X-Trace-ID"],
 )
 
@@ -315,6 +322,22 @@ def root(request: Request):
 def health():
     """Liveness check; does not depend on external providers. ``version`` says which build is running."""
     return {"status": "ok", "version": app.version}
+
+
+@app.get("/auth/config")
+def auth_config():
+    """Public: tells the page whether it must hold a ModelOS session token. Carries no secret."""
+    return {"authRequired": auth_enabled()}
+
+
+@app.get("/auth/me")
+def auth_me(request: Request):
+    """The user the session token belongs to. The middleware has already verified the token (401 otherwise)."""
+    user = current_user(request)
+    if user is None:                       # authentication is switched off (JWT_SECRET=off): there is no signed-in user
+        return {"success": True, "authenticated": False, "user": None}
+    return {"success": True, "authenticated": True,
+            "user": {"id": user.user_id, "email": user.email, "expiresAt": user.expires_at}}
 
 
 @app.get("/ready")
@@ -584,11 +607,15 @@ def upload_industry_sources(
                 raw_bytes=item["raw"],
             )
             uploaded_sources.append(source)
-        except ValueError as exc:
+        except ValueError:
+            # The reason stays in the server log (with the request id); the caller is told only that this file was not accepted, so
+            # nothing about the server's internals is sent back with a rejection.
+            logger.warning("Source upload rejected: %s (industry=%s domain=%s)", file_name, industryType, domain, exc_info=True)
             errors.append({
                 "file": file_name,
                 "index": index,
-                "error": str(exc),
+                "error": "This file could not be saved as a source. Check that it is a valid source document; "
+                         f"support can find the reason in the server log under request id {current_request_id() or 'unknown'}.",
             })
 
     if uploaded_sources:
@@ -1143,7 +1170,7 @@ async def generate_scenario(req: GenerateRequest) -> GenerateResponse:
         return JSONResponse(
             status_code=202,
             content={"success": True, "status": exc.phase, "requestedScenarioId": requested_scenario_id,
-                     "message": str(exc), "retryAfterSeconds": exc.retry_after},
+                     "message": _spec_not_ready_message(exc.phase, int(exc.retry_after)), "retryAfterSeconds": int(exc.retry_after)},
             headers={"Retry-After": str(exc.retry_after)},
         )
     except ValueError as exc:

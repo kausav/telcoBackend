@@ -1,52 +1,93 @@
-"""Static API-token authentication (a stop-gap until a real login flow exists).
+"""Session-token authentication.
 
-Callers send the token as ``Authorization: Bearer <token>`` or ``X-API-Key: <token>``. Tokens come from the environment
-(``API_STATIC_TOKENS``, comma-separated for rotation); with none configured every protected request is refused, and ``off`` switches authentication off. Probes (``/health``, ``/ready``)
-and CORS preflight requests never need a token, nor do the web UI's own files when the server also serves the UI (core/ui_static.py). A token is never logged and is compared in constant time.
+The ModelOS platform signs a JWT (HS256) for the signed-in user and sends the user to this service with it. The web UI keeps the token
+for the browser session and sends it as ``Authorization: Bearer <token>``; this module verifies it on every protected request.
+
+A token is accepted only when all of these hold:
+  * the signature matches ``JWT_SECRET`` and the algorithm is HS256 (``none`` and every other algorithm are refused);
+  * it carries an ``exp`` that has not passed (a small clock-skew leeway applies) and a non-empty ``userId``.
+
+The verified user is placed on ``request.state.user`` and its id is added to every later log line of the request. The token itself and the
+e-mail address are never logged. Probes (``/health``, ``/ready``), ``/auth/config``, CORS preflight requests and the web UI's own files
+(core/ui_static.py) never need a token.
+
+``JWT_SECRET`` unset: authentication stays ON and every protected request is refused. ``JWT_SECRET=off``: authentication is off (local development only).
 """
 from __future__ import annotations
 
-import hashlib
-import hmac
 import logging
+from dataclasses import dataclass
 
+import jwt
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
-from config.runtime import API_AUTH_DISABLED, API_AUTH_PROTECT_DOCS, API_AUTH_PUBLIC_PATHS, API_STATIC_TOKENS
+from config.runtime import (
+    API_AUTH_DISABLED, API_AUTH_PROTECT_DOCS, API_AUTH_PUBLIC_PATHS, JWT_ALGORITHMS, JWT_EMAIL_CLAIM, JWT_LEEWAY_SECONDS,
+    JWT_MIN_SECRET_BYTES, JWT_SECRET, JWT_USER_ID_CLAIM,
+)
 from core.error_handlers import _json_response
 from core.errors import ErrorCode
+from core.observability import bind
 from core.ui_static import is_ui_path
 
 logger = logging.getLogger(__name__)
 
 DOC_PATHS = ("/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect")
 
+# Fixed, caller-safe wording: what is wrong with a token is logged, never echoed back.
+_MESSAGE_MISSING = "Sign in through ModelOS to use this service: a session token is required (Authorization: Bearer <token>)."
+_MESSAGE_EXPIRED = "Your ModelOS session has expired. Return to ModelOS and open Source again."
+_MESSAGE_INVALID = "Your ModelOS session could not be verified. Return to ModelOS and open Source again."
 
-def _digest(value: str) -> bytes:
-    return hashlib.sha256(value.encode("utf-8")).digest()
+
+@dataclass(frozen=True)
+class SessionUser:
+    user_id: str
+    email: str | None
+    expires_at: int
 
 
-_VALID = [_digest(t) for t in API_STATIC_TOKENS]
+class AuthError(Exception):
+    """A token was refused. ``reason`` is a short machine word for the log; ``message`` is what the caller is told."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.message = message
 
 
 def enabled() -> bool:
     return not API_AUTH_DISABLED
 
 
-def presented_token(request: Request) -> str:
-    """The token the caller sent, from the Authorization header (Bearer) or X-API-Key; "" when there is none."""
+def bearer_token(request: Request) -> str:
+    """The token from ``Authorization: Bearer <token>``; "" when there is none."""
     header = str(request.headers.get("Authorization") or "").strip()
-    if header[:7].lower() == "bearer ":
-        return header[7:].strip()
-    return str(request.headers.get("X-API-Key") or "").strip()
+    return header[7:].strip() if header[:7].lower() == "bearer " else ""
 
 
-def token_ok(token: str) -> bool:
+def verify_token(token: str, *, secret: str | None = None) -> SessionUser:
+    """Return the user a valid token belongs to, or raise ``AuthError``."""
+    key = JWT_SECRET if secret is None else secret
     if not token:
-        return False
-    candidate = _digest(token)
-    return any(hmac.compare_digest(candidate, valid) for valid in _VALID)       # no early exit on the first match: same work for every token
+        raise AuthError("missing", _MESSAGE_MISSING)
+    if not key:
+        raise AuthError("no_secret", _MESSAGE_INVALID)          # JWT_SECRET is not configured: nothing can be verified
+    try:
+        claims = jwt.decode(
+            token, key, algorithms=list(JWT_ALGORITHMS), leeway=JWT_LEEWAY_SECONDS,
+            options={"require": ["exp", JWT_USER_ID_CLAIM], "verify_signature": True, "verify_exp": True},
+        )
+    except jwt.ExpiredSignatureError:
+        raise AuthError("expired", _MESSAGE_EXPIRED) from None
+    except jwt.PyJWTError as exc:
+        raise AuthError(type(exc).__name__, _MESSAGE_INVALID) from None
+    user_id = claims.get(JWT_USER_ID_CLAIM)
+    if not isinstance(user_id, str) or not user_id.strip():
+        raise AuthError("bad_user_id", _MESSAGE_INVALID)
+    email = claims.get(JWT_EMAIL_CLAIM)
+    return SessionUser(user_id=user_id.strip(), email=email if isinstance(email, str) and email else None, expires_at=int(claims["exp"]))
 
 
 def needs_token(request: Request) -> bool:
@@ -60,32 +101,45 @@ def needs_token(request: Request) -> bool:
     return True
 
 
+def _unauthorized(request: Request, message: str) -> JSONResponse:
+    response = _json_response(request, 401, ErrorCode.UNAUTHORIZED, message)
+    response.headers["WWW-Authenticate"] = 'Bearer realm="modelos"'
+    return response
+
+
 async def api_token_middleware(request: Request, call_next):
-    if needs_token(request) and not token_ok(presented_token(request)):
-        response: JSONResponse = _json_response(request, 401, ErrorCode.UNAUTHORIZED,
-                                                "A valid API token is required. Send it as 'Authorization: Bearer <token>' or 'X-API-Key: <token>'.")
-        response.headers["WWW-Authenticate"] = "Bearer"
-        return response
+    if needs_token(request):
+        try:
+            user = verify_token(bearer_token(request))
+        except AuthError as exc:
+            logger.info("Request refused: session token %s", exc.reason)
+            return _unauthorized(request, exc.message)
+        request.state.user = user
+        bind(user_id=user.user_id)
     return await call_next(request)
+
+
+def current_user(request: Request) -> SessionUser | None:
+    return getattr(request.state, "user", None)
 
 
 def log_startup() -> None:
     if API_AUTH_DISABLED:
-        logger.warning("API authentication is OFF (API_STATIC_TOKENS=off): do not run like this outside local development")
-    elif _VALID:
-        logger.info("API authentication: static token required (%d token(s) configured)", len(_VALID))
+        logger.warning("API authentication is OFF (JWT_SECRET=off): do not run like this outside local development")
+    elif not JWT_SECRET:
+        logger.error("JWT_SECRET is not set: authentication is ON and no session token can be verified, so every protected request is refused")
     else:
-        logger.error("API_STATIC_TOKENS is not set: authentication is ON and no token is accepted, so every protected request is refused")
+        if len(JWT_SECRET.encode("utf-8")) < JWT_MIN_SECRET_BYTES:
+            logger.warning("JWT_SECRET is shorter than %d bytes: use the full-length secret the platform signs with", JWT_MIN_SECRET_BYTES)
+        logger.info("API authentication: ModelOS session token required (%s)", "/".join(JWT_ALGORITHMS))
 
 
 def openapi_security(schema: dict) -> dict:
-    """Add the two accepted token headers to the OpenAPI document so the docs page offers an Authorize button."""
+    """Add the bearer scheme to the OpenAPI document so the docs page offers an Authorize button."""
     if not enabled():
         return schema
     components = schema.setdefault("components", {})
-    components.setdefault("securitySchemes", {}).update({
-        "BearerToken": {"type": "http", "scheme": "bearer", "description": "Static API token"},
-        "ApiKey": {"type": "apiKey", "in": "header", "name": "X-API-Key", "description": "Static API token"},
-    })
-    schema["security"] = [{"BearerToken": []}, {"ApiKey": []}]
+    components.setdefault("securitySchemes", {})["BearerAuth"] = {
+        "type": "http", "scheme": "bearer", "bearerFormat": "JWT", "description": "ModelOS session token (JWT)"}
+    schema["security"] = [{"BearerAuth": []}]
     return schema

@@ -3,7 +3,7 @@
 Nothing happens unless a built UI is present: the folder named by ``UI_DIR`` (default ``/app/ui``) must hold ``index.html``. Without it
 the server behaves exactly as before, so local development and the API-only image are unchanged.
 
-What is served (all of it public: the page has to load before it can send a token):
+What is served (all of it public: the page has to load before it can hold a session token):
   * ``/``                  the UI when the caller asks for HTML (a browser); the JSON liveness answer otherwise
   * ``/assets/...``        the build's fingerprinted files, cached for a year
   * ``/source``            the UI again, for deployments where a load balancer or a bookmark opens the app under that address;
@@ -16,12 +16,11 @@ What is served (all of it public: the page has to load before it can send a toke
   * ``/<file>``            each file at the top level of the folder (favicon, logo, ...), found once at start-up
   * ``/runtime-config.js`` settings for the page, read from the environment at request time, so they can differ per environment
                            without rebuilding the image: every ``VITE_*`` variable of the running service, e.g.
-                           ``window.__APP_CONFIG__ = {"VITE_API_TOKEN": "...", "VITE_DEFAULT_COUNTRY": "IN"}``
+                           ``window.__APP_CONFIG__ = {"VITE_PLATFORM_URL": "...", "VITE_DEFAULT_COUNTRY": "IN"}``
 
 Only ``VITE_*`` variables are ever sent to the page (the same convention Vite uses for "public to the browser"), so MONGODB_URI,
-GEMINI_API_KEY and the like can never leak through here. ``UI_API_TOKEN`` is accepted as another name for ``VITE_API_TOKEN``.
-Whatever is sent is visible to every visitor who can load the page: the token is a convenience for a UI that sits behind the
-platform's own access control (IAP, a load balancer, a VPN), not a secret from the people who open the page.
+GEMINI_API_KEY, JWT_SECRET and the like can never leak through here. Whatever is sent is visible to every visitor who can load the
+page, so it holds settings only, never a secret: the user's session token comes from the ModelOS platform, not from this file.
 
 The folder is ``UI_DIR``, or ``STATIC_DIR`` if that is what the image sets.
 """
@@ -102,13 +101,9 @@ def serve_index_if_browser(request: Request) -> Response | None:
 
 
 def runtime_settings(env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """The VITE_* variables the page may read. Empty values are left out; UI_API_TOKEN fills VITE_API_TOKEN when that is unset."""
+    """The VITE_* variables the page may read. Empty values are left out."""
     source = os.environ if env is None else env
-    settings = {k: v.strip() for k, v in source.items() if k.startswith("VITE_") and v.strip()}
-    legacy = (source.get("UI_API_TOKEN") or "").strip()
-    if legacy and "VITE_API_TOKEN" not in settings:
-        settings["VITE_API_TOKEN"] = legacy
-    return dict(sorted(settings.items()))
+    return dict(sorted((k, v.strip()) for k, v in source.items() if k.startswith("VITE_") and v.strip()))
 
 
 def runtime_config_body(env: Mapping[str, str] | None = None) -> str:
@@ -155,8 +150,6 @@ def mount_ui(app: FastAPI) -> bool:
         app.add_api_route(route, lambda: index_response(), methods=["GET"], include_in_schema=False)
         app.add_api_route(route + "/{page:path}", _app_page, methods=["GET"], include_in_schema=False)
 
-    if "VITE_API_TOKEN" not in runtime_settings():
-        logger.warning("No VITE_API_TOKEN (or UI_API_TOKEN) is set: the page will not send a token, so it only works while API authentication is off")
     logger.info("Serving the web UI from %s (%d top-level file(s))", UI_DIR, len(_top_level))
     return True
 

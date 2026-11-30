@@ -126,6 +126,7 @@ _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer [REDACTED]"),
     (re.compile(r"(?i)(api[_-]?key|x-api-key|x-goog-api-key|access[_-]?token|auth[_-]?token|token|authorization|password|passwd|secret)"
                 r"([\"']?\s*[:=]\s*[\"']?)[^\s,;\"'&}]+"), r"\1\2[REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}"), "[REDACTED_JWT]"),   # a session token wherever it appears
     (re.compile(r"AIza[0-9A-Za-z_\-]{30,}"), "[REDACTED]"),
     (re.compile(r"(?i)(mongodb(?:\+srv)?://[^/\s:@]+:)[^@\s/]+@"), r"\1[REDACTED]@"),
 )

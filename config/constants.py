@@ -5,7 +5,7 @@ The service reads exactly four values from the environment, because they are sec
     GEMINI_API_KEY       the Gemini API key
     MONGODB_URI          the MongoDB connection string
     MONGODB_DB_NAME      the database name (default below)
-    API_STATIC_TOKENS    the static API token(s), comma-separated so a token can be rotated; "off" disables authentication
+    JWT_SECRET           the secret the ModelOS platform signs session tokens with (HS256); "off" disables authentication
 
 Everything else lives here. Change a value in this file and redeploy; nothing else needs setting. No secret belongs in this file.
 """
@@ -39,8 +39,13 @@ DRAFT_TTL_SECONDS = 86_400
 
 # ---- HTTP / API ------------------------------------------------------------------------------------------------------
 CORS_ALLOW_ORIGINS = ["http://localhost:3000", "http://localhost:5173"]   # add the UI's origin here when it is served elsewhere
-API_AUTH_PUBLIC_PATHS = ("/", "/health", "/ready")                       # never need the token (probes)
-API_AUTH_PROTECT_DOCS = False                                            # True: the interactive docs need the token as well
+API_AUTH_PUBLIC_PATHS = ("/", "/health", "/ready", "/auth/config")       # never need a session token (probes, and the page asking how to sign in)
+API_AUTH_PROTECT_DOCS = False                                            # True: the interactive docs need a session token as well
+JWT_ALGORITHMS = ("HS256",)                                              # the only signing algorithm accepted ("none" and RS*/ES* are refused)
+JWT_USER_ID_CLAIM = "userId"                                             # claim holding the platform's user id (required)
+JWT_EMAIL_CLAIM = "email"                                                # claim holding the user's e-mail (optional; shown in the UI, never logged)
+JWT_LEEWAY_SECONDS = 30                                                  # clock skew tolerated between the platform pod and this one
+JWT_MIN_SECRET_BYTES = 32                                                # a shorter secret is accepted but logged as a warning
 RUNTIME_DATA_DIR = "runtime_data"                                        # relative to the project root, or absolute
 MAX_CSV_BYTES = 10 * 1024 * 1024
 # True: a CSV schema upload is accepted for every industry/domain, including those that have registered MongoDB source documents
