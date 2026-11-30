@@ -24,7 +24,7 @@ from fastapi.responses import JSONResponse
 
 from config.runtime import (
     API_AUTH_DISABLED, API_AUTH_PROTECT_DOCS, API_AUTH_PUBLIC_PATHS, JWT_ALGORITHMS, JWT_EMAIL_CLAIM, JWT_LEEWAY_SECONDS,
-    JWT_MIN_SECRET_BYTES, JWT_SECRET, JWT_USER_ID_CLAIM,
+    JWT_MIN_LENGTH, JWT_SECRET, JWT_USER_ID_CLAIM, JWT_WEAK,
 )
 from core.error_handlers import _json_response
 from core.errors import ErrorCode
@@ -124,14 +124,16 @@ def current_user(request: Request) -> SessionUser | None:
 
 
 def log_startup() -> None:
+    """Say how authentication is set up. Only the setting's state is logged, never the signing value or anything derived from it."""
     if API_AUTH_DISABLED:
         logger.warning("API authentication is OFF (JWT_SECRET=off): do not run like this outside local development")
-    elif not JWT_SECRET:
+        return
+    if not JWT_SECRET:
         logger.error("JWT_SECRET is not set: authentication is ON and no session token can be verified, so every protected request is refused")
-    else:
-        if len(JWT_SECRET.encode("utf-8")) < JWT_MIN_SECRET_BYTES:
-            logger.warning("JWT_SECRET is shorter than %d bytes: use the full-length secret the platform signs with", JWT_MIN_SECRET_BYTES)
-        logger.info("API authentication: ModelOS session token required (%s)", "/".join(JWT_ALGORITHMS))
+        return
+    if JWT_WEAK:
+        logger.warning("The configured JWT signing value is shorter than %d bytes: use the full-length value the platform signs with", JWT_MIN_LENGTH)
+    logger.info("API authentication: ModelOS session token required (%s)", "/".join(JWT_ALGORITHMS))
 
 
 def openapi_security(schema: dict) -> dict:

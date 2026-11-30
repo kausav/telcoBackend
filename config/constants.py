@@ -45,7 +45,7 @@ JWT_ALGORITHMS = ("HS256",)                                              # the o
 JWT_USER_ID_CLAIM = "userId"                                             # claim holding the platform's user id (required)
 JWT_EMAIL_CLAIM = "email"                                                # claim holding the user's e-mail (optional; shown in the UI, never logged)
 JWT_LEEWAY_SECONDS = 30                                                  # clock skew tolerated between the platform pod and this one
-JWT_MIN_SECRET_BYTES = 32                                                # a shorter secret is accepted but logged as a warning
+JWT_MIN_LENGTH = 32                                                      # a signing secret shorter than this many bytes is accepted but logged as a warning
 RUNTIME_DATA_DIR = "runtime_data"                                        # relative to the project root, or absolute
 MAX_CSV_BYTES = 10 * 1024 * 1024
 # True: a CSV schema upload is accepted for every industry/domain, including those that have registered MongoDB source documents
