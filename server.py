@@ -46,6 +46,13 @@ from core.csv_scenario import infer_type_of_data, parse_definition_csv
 from config.country_metadata import COUNTRY_BASE
 from config.runtime import CORS_ALLOW_ORIGINS, CSV_IMPORT_ALLOW_SOURCE_BACKED, MAX_CSV_BYTES, INDUSTRY_SOURCE_MAX_JSON_BYTES
 from core.agentic_workflow import AgenticSchemaWorkflow, get_agentic_workflow
+from core.er_agent import ErGenerationError, get_er_agent
+from core.er_datagen import ErDataError, ErDataRequest, ErDataResponse, generate_data as generate_er_data
+from core.er_input import ErInputError, ErInputTooLarge
+from core.er_sample import ErSampleError, ErSampleNotFound, ErSampleRequest, ErSampleResponse, build_sample as build_er_sample
+from core.er_scenarios import ErScenarioError, ErScenarioNotFound
+from core.er_styles import ErStyleUnavailable, list_styles
+from core.er_models import ErGenerateRequest, ErGenerateResponse, ErModel, ErValidateResponse, has_errors, validate_model
 from core.json_domain_policy import is_json_grounded_domain
 from core.scenario_variable_store import upsert_recommended, get_recommended, set_user_variables, get_user_variables, get_user_variable_records, delete_user_variable
 from models.database import ping as ping_mongodb
@@ -1047,6 +1054,104 @@ async def propose_scenario(req: ScenarioProposeRequest):
         # runtime bugs must continue to reach the global 500 handler instead of being
         # mislabeled as a provider outage.
         raise HTTPException(status_code=503, detail={"error": str(exc)}) from exc
+
+
+@app.get("/er/styles", tags=["ER model"])
+def er_styles():
+    """The modelling styles a model can be drafted in, and which of them can be used now (``available``). Only ``er`` is available today."""
+    return {"default": "er", "styles": [{"id": s.id, "label": s.label, "description": s.description, "available": s.available} for s in list_styles()]}
+
+
+@app.post("/er/generate", response_model=ErGenerateResponse, tags=["ER model"])
+async def er_generate(req: ErGenerateRequest):
+    """Draft an ER model with the LLM from catalog scenarios (``scenarioIds`` / ``journeyIds``), from CSV, JSON or SQL files, or from both.
+
+    * Scenarios only: the model is designed for those scenarios; no file is needed.
+    * Files: ``inputType`` says how to read them. ``relationships`` (one 'child.column -> parent.column' per line) is kept exactly as given;
+      without it the model works the links out from names and values (a link every value of which is found in another table's key is added).
+    * Both: the files are read, and the scenarios tell the model what the data is for.
+    The reply is an editable model (entities, attributes, relationships, business rules, each with a stable id) and ``issues``: what the checks found,
+    and anything corrected against the input. Nothing is stored; the caller keeps the model and edits it.
+    """
+    started = perf_counter()
+    bind(er_input_type=req.inputType or "scenarios", er_sources=len(req.sources), er_scenarios=len(req.scenarioIds) + len(req.journeyIds))
+    try:
+        result = await run_in_threadpool(get_er_agent().generate, req)
+    except ErScenarioNotFound as exc:
+        raise HTTPException(status_code=404, detail={"error": str(exc)}) from exc
+    except ErStyleUnavailable as exc:
+        raise HTTPException(status_code=422, detail={"error": str(exc)}) from exc
+    except ErInputTooLarge as exc:
+        raise HTTPException(status_code=413, detail={"error": str(exc)}) from exc
+    except (ErInputError, ErScenarioError) as exc:
+        raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+    except ErGenerationError as exc:
+        raise HTTPException(status_code=502, detail={"error": str(exc)}) from exc
+    except (RuntimeError, EnvironmentError) as exc:
+        raise HTTPException(status_code=503, detail={"error": str(exc)}) from exc      # no API key, or google-genai missing
+    elapsed_ms = (perf_counter() - started) * 1000.0
+    logger.info("[Latency] /er/generate type=%s entities=%d elapsed_ms=%.1f", req.inputType or "scenarios", len(result.model.entities), elapsed_ms,
+                extra={"event": "er_generate_done", "elapsed_ms": round(elapsed_ms, 1)})
+    return result
+
+
+@app.post("/er/validate", response_model=ErValidateResponse, tags=["ER model"])
+def er_validate(model: ErModel):
+    """Check an ER model, typically one a person has been editing. No LLM is called; ``valid`` is false only when there is an error."""
+    issues = validate_model(model)
+    return ErValidateResponse(valid=not has_errors(issues), issues=issues)
+
+
+@app.post("/er/sample", response_model=ErSampleResponse, tags=["ER model"])
+async def er_sample(req: ErSampleRequest):
+    """Make EXAMPLE input files (CSV, JSON or SQL) that show what can be uploaded, for a scenario (``scenarioId``) or a journey (``journeyId``).
+
+    ``relationships`` chooses whether the files say how they join (``declared``, recommended: SQL with FOREIGN KEY, CSV and JSON with a
+    ``relationships.txt``) or not (``implied``). ``layout="single"`` (JSON) makes one nested document. This is not how a model is made: send
+    scenarios and/or files to ``POST /er/generate`` for that.
+
+    Nothing is stored in the code: the scenario is read from the catalog, the LLM designs the tables for it, and the rows are generated so that
+    foreign keys match. The reply's ``sources`` can be downloaded as files or sent as they are to ``POST /er/generate``.
+    A design is kept in memory per scenario, rows and seed, so asking for CSV, then JSON, then SQL costs one LLM design.
+    """
+    started = perf_counter()
+    bind(er_input_type=req.inputType, er_sample_scenario=req.scenarioId or req.journeyId)
+    try:
+        result = await run_in_threadpool(build_er_sample, req)
+    except ErSampleNotFound as exc:
+        raise HTTPException(status_code=404, detail={"error": str(exc)}) from exc
+    except ErSampleError as exc:
+        raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+    except ErDataError as exc:
+        raise HTTPException(status_code=422, detail={"error": str(exc), "issues": [i.model_dump() for i in exc.issues]}) from exc
+    except ErGenerationError as exc:
+        raise HTTPException(status_code=502, detail={"error": str(exc)}) from exc
+    except (RuntimeError, EnvironmentError) as exc:
+        raise HTTPException(status_code=503, detail={"error": str(exc)}) from exc      # no API key, or google-genai missing
+    logger.info("[Latency] /er/sample type=%s scenario=%s elapsed_ms=%.1f", req.inputType, result.scenario.id, (perf_counter() - started) * 1000.0,
+                extra={"event": "er_sample_done"})
+    return result
+
+
+@app.post("/er/generate-data", response_model=ErDataResponse, tags=["ER model"])
+async def er_generate_data(req: ErDataRequest):
+    """Generate synthetic rows for every entity of an ER model, with each foreign key pointing at a real parent row.
+
+    Send the model (as edited), how many rows each entity should get (``rowCounts`` by entity id, else ``defaultRows``) and optionally a
+    ``seed`` (same model + seed + ``asOf`` = same rows). With ``useLlm`` the LLM is asked once for realistic value rules; without it,
+    rules are inferred from attribute names and types. The reply carries the tables, the rule used for every attribute, and ``check``: an
+    integrity check run on the rows themselves (orphans, repeated keys, empty required values). Nothing is stored.
+    """
+    started = perf_counter()
+    bind(er_entities=len(req.model.entities), er_use_llm=req.useLlm)
+    try:
+        result = await run_in_threadpool(generate_er_data, req)
+    except ErDataError as exc:
+        raise HTTPException(status_code=422, detail={"error": str(exc), "issues": [i.model_dump() for i in exc.issues]}) from exc
+    elapsed_ms = (perf_counter() - started) * 1000.0
+    logger.info("[Latency] /er/generate-data entities=%d rows=%d llm=%s ok=%s elapsed_ms=%.1f", len(result.tables), result.totalRows, req.useLlm,
+                result.check.ok, elapsed_ms, extra={"event": "er_generate_data_done", "elapsed_ms": round(elapsed_ms, 1)})
+    return result
 
 
 def _prepare_generation_spec(variables: list[dict], meta: dict, *, hint_key: str | None = None) -> dict:

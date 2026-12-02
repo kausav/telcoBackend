@@ -82,6 +82,37 @@ SCHEMA_MAX_VARIABLES = 60                      # variables per proposal, DB vari
 SCHEMA_MIN_VARIABLE_SCORE = 42.0
 PROPOSE_LLM_ADVISOR = True
 
+# ---- ER model generation (core/er_*.py) ------------------------------------------------------------------------------
+ER_MAX_SOURCES = 10                            # CSV / JSON / SQL files (or pasted texts) in one request
+ER_MAX_SOURCE_BYTES = 2 * 1024 * 1024          # one source
+ER_MAX_TOTAL_BYTES = 6 * 1024 * 1024           # all sources of one request together
+ER_DIGEST_MAX_CHARS = 60_000                   # what the model is shown of the sources (a structure summary, never the whole file)
+ER_CSV_SAMPLE_ROWS = 50                        # rows of a CSV read to infer column types and key columns
+ER_JSON_SAMPLE_ITEMS = 50                      # array items read to infer a JSON structure
+ER_JSON_MAX_DEPTH = 8
+ER_MAX_ENTITIES = 80                           # an ER model larger than this is refused
+ER_MAX_ATTRIBUTES = 120                        # attributes in one entity
+ER_NOTES_MAX_CHARS = 2_000                     # the person's free-text hint to the model
+ER_LLM_TIMEOUT_MS = 120_000                    # one model call that drafts a model
+ER_LLM_REPAIR_ROUNDS = 1                       # extra calls that send the model's own validation errors back (0 = none)
+ER_DATA_DEFAULT_ROWS = 50                        # rows per entity when the request does not say
+ER_DATA_MAX_ROWS_PER_ENTITY = 20_000             # one table of generated data
+ER_DATA_MAX_TOTAL_ROWS = 100_000                 # all tables of one request together
+ER_DATA_MAX_CHOICES = 50                         # values of one choice rule
+ER_DATA_LLM_TIMEOUT_MS = 90_000                  # the one model call that picks realistic value rules
+ER_SAMPLE_DEFAULT_ROWS = 12                      # rows per table of a generated sample input
+ER_SAMPLE_MAX_ROWS = 200
+ER_SAMPLE_MAX_TABLES = 8                         # tables the model is asked to design for one sample
+ER_SAMPLE_CACHE_SIZE = 32                        # designed samples kept in memory, so CSV, JSON and SQL of one scenario cost one design
+ER_SCENARIO_MAX_IDS = 12                          # scenarios + journeys that one ER model may be drafted from
+ER_SCENARIO_BRIEF_MAX_CHARS = 6_000               # what the model reads about them (catalog text, clipped)
+ER_SCENARIO_MAX_TABLES = 10                       # tables the model is asked to design when there are no files to read
+ER_RELATIONSHIPS_MAX_CHARS = 4_000                # the person's own list of relationships, one per line
+ER_RULES_MAX_CHARS = 3_000                        # the person's business rules, one per line
+ER_MAX_RULES = 30                                 # business rules kept in one model
+ER_PROFILE_MAX_ROWS = 20_000                      # rows of an uploaded CSV / JSON collection read to profile its columns
+ER_PROFILE_MAX_VALUES = 12                        # most frequent values kept for a low-variety, non-sensitive column
+
 # ---- Generation spec design ------------------------------------------------------------------------------------------
 SPEC_LLM_TIMEOUT_MS = 240_000                  # one model call that designs a spec
 SPEC_REVIEW = True                             # a second model reads a sample of the data and reports what looks wrong
