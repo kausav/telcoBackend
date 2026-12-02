@@ -5,7 +5,7 @@ The service reads exactly four values from the environment, because they are sec
     GEMINI_API_KEY       the Gemini API key
     MONGODB_URI          the MongoDB connection string
     MONGODB_DB_NAME      the database name (default below)
-    JWT_SECRET           the secret the ModelOS platform signs session tokens with (HS256); "off" disables authentication
+    JWT_SECRET           the secret the ModelOS platform signs session tokens with (HS256); empty = signature NOT verified (temporary); "off" disables authentication
 
 Everything else lives here. Change a value in this file and redeploy; nothing else needs setting. No secret belongs in this file.
 """

@@ -35,11 +35,15 @@ except OSError as exc:
 CORS_ALLOW_ORIGINS = list(_c.CORS_ALLOW_ORIGINS)
 
 # Session-token verification. The ModelOS platform signs a JWT (HS256) for the signed-in user and sends it with the user to this service;
-# JWT_SECRET is the shared signing secret. Unset: authentication stays ON and no token can be verified (every protected request is
-# refused until the variable is set). "off" switches authentication off (local development only).
+# JWT_SECRET is the shared signing secret.
+#   a value  -> every token's signature is verified with it (the secure setting).
+#   empty/unset -> TEMPORARY, until the platform's signing secret is available: a token is still REQUIRED and its format, expiry and userId are
+#                  checked, but its SIGNATURE IS NOT VERIFIED, so anyone who can write a token can sign in as any user. Not secure.
+#   "off"    -> authentication is switched off entirely (no token needed; local development only).
 _raw_secret = os.getenv("JWT_SECRET", "").strip()
 API_AUTH_DISABLED = _raw_secret.lower() in {"off", "none", "disabled"}
 JWT_SECRET = "" if API_AUTH_DISABLED else _raw_secret
+API_AUTH_UNVERIFIED = not API_AUTH_DISABLED and JWT_SECRET == ""
 JWT_ALGORITHMS = tuple(_c.JWT_ALGORITHMS)
 JWT_USER_ID_CLAIM = _c.JWT_USER_ID_CLAIM
 JWT_EMAIL_CLAIM = _c.JWT_EMAIL_CLAIM

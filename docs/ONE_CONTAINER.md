@@ -19,7 +19,7 @@ The UI is a single page with no URL routes of its own, so the server needs no ca
 |---|---|
 | `UI_DIR` (or `STATIC_DIR`) | Folder with the built UI (`/app/ui` in `Dockerfile.combined`). |
 | `VITE_API_HOST`, `VITE_DEFAULT_COUNTRY`, `VITE_PLATFORM_URL` | Frontend settings, sent to the page. `VITE_API_HOST=same-origin` makes it call this server. `VITE_PLATFORM_URL` is where "Return to ModelOS" goes. |
-| `JWT_SECRET` | Secret the platform signs session tokens with (HS256). Required: unset, every API call is refused. `off` disables authentication (local development only). Never sent to the page. |
+| `JWT_SECRET` | Secret the platform signs session tokens with (HS256). Empty (temporary, until the platform's signing secret is available): a token is still required and its expiry and `userId` are checked, but its signature is **not** verified, so anyone can write a token; never leave it empty on a deployed service. `off` disables authentication entirely (local development only). Never sent to the page. |
 | `UI_PAGE_PATHS` | Extra addresses that also show the UI, comma-separated (default `/source`, for a load balancer or bookmark that opens the app there). A path that already belongs to an API route is never taken over. |
 
 ## Session flow

@@ -11,7 +11,9 @@ The verified user is placed on ``request.state.user`` and its id is added to eve
 e-mail address are never logged. Probes (``/health``, ``/ready``), ``/auth/config``, CORS preflight requests and the web UI's own files
 (core/ui_static.py) never need a token.
 
-``JWT_SECRET`` unset: authentication stays ON and every protected request is refused. ``JWT_SECRET=off``: authentication is off (local development only).
+``JWT_SECRET`` empty or unset (TEMPORARY, until the platform's signing secret is available): a token is still required and its format, HS256 header,
+``exp`` and ``userId`` are checked, but its SIGNATURE IS NOT VERIFIED. Anyone who can write a token can then act as any user, so this is not
+secure and must not be used for a service that other people can reach. ``JWT_SECRET=off``: authentication is off entirely (local development only).
 """
 from __future__ import annotations
 
@@ -23,7 +25,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from config.runtime import (
-    API_AUTH_DISABLED, API_AUTH_PROTECT_DOCS, API_AUTH_PUBLIC_PATHS, JWT_ALGORITHMS, JWT_EMAIL_CLAIM, JWT_LEEWAY_SECONDS,
+    API_AUTH_DISABLED, API_AUTH_PROTECT_DOCS, API_AUTH_UNVERIFIED, API_AUTH_PUBLIC_PATHS, JWT_ALGORITHMS, JWT_EMAIL_CLAIM, JWT_LEEWAY_SECONDS,
     JWT_MIN_LENGTH, JWT_SECRET, JWT_USER_ID_CLAIM, JWT_WEAK,
 )
 from core.error_handlers import _json_response
@@ -70,14 +72,16 @@ def bearer_token(request: Request) -> str:
 def verify_token(token: str, *, secret: str | None = None) -> SessionUser:
     """Return the user a valid token belongs to, or raise ``AuthError``."""
     key = JWT_SECRET if secret is None else secret
+    unverified = (API_AUTH_UNVERIFIED if secret is None else secret == "")     # no secret configured: the signature cannot be checked
     if not token:
         raise AuthError("missing", _MESSAGE_MISSING)
-    if not key:
-        raise AuthError("no_secret", _MESSAGE_INVALID)          # JWT_SECRET is not configured: nothing can be verified
     try:
+        if unverified:
+            if jwt.get_unverified_header(token).get("alg") not in JWT_ALGORITHMS:
+                raise AuthError("bad_algorithm", _MESSAGE_INVALID)
         claims = jwt.decode(
-            token, key, algorithms=list(JWT_ALGORITHMS), leeway=JWT_LEEWAY_SECONDS,
-            options={"require": ["exp", JWT_USER_ID_CLAIM], "verify_signature": True, "verify_exp": True},
+            token, key or None, algorithms=list(JWT_ALGORITHMS), leeway=JWT_LEEWAY_SECONDS,
+            options={"require": ["exp", JWT_USER_ID_CLAIM], "verify_signature": not unverified, "verify_exp": True},
         )
     except jwt.ExpiredSignatureError:
         raise AuthError("expired", _MESSAGE_EXPIRED) from None
@@ -126,10 +130,11 @@ def current_user(request: Request) -> SessionUser | None:
 def log_startup() -> None:
     """Say how authentication is set up. Only the setting's state is logged, never the signing value or anything derived from it."""
     if API_AUTH_DISABLED:
-        logger.warning("API authentication is OFF (JWT_SECRET=off): do not run like this outside local development")
+        logger.warning("API authentication is OFF (JWT_SECRET=off): every request is allowed. Do not run like this outside local development")
         return
-    if not JWT_SECRET:
-        logger.error("JWT_SECRET is not set: authentication is ON and no session token can be verified, so every protected request is refused")
+    if API_AUTH_UNVERIFIED:
+        logger.warning("JWT_SECRET is empty: a session token is required and its expiry and userId are checked, but its SIGNATURE IS NOT VERIFIED, "
+                       "so anyone can write a token and act as any user. Set JWT_SECRET to the platform's signing secret before exposing this service")
         return
     if JWT_WEAK:
         logger.warning("The configured JWT signing value is shorter than %d bytes: use the full-length value the platform signs with", JWT_MIN_LENGTH)

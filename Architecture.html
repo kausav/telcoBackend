@@ -412,7 +412,7 @@ fits     = spent + expected &lt;= window</code></pre>
 <tr><td><code>GEMINI_API_KEY</code></td><td>Gemini API key.</td></tr>
 <tr><td><code>MONGODB_URI</code></td><td>MongoDB connection string.</td></tr>
 <tr><td><code>MONGODB_DB_NAME</code></td><td>Database name (default <code>telco_scenario_db</code> when empty).</td></tr>
-<tr><td><code>JWT_SECRET</code></td><td>Secret the ModelOS platform signs session tokens (JWT, HS256) with. Unset: every protected request is refused. <code>off</code>: authentication disabled (development only).</td></tr>
+<tr><td><code>JWT_SECRET</code></td><td>Secret the ModelOS platform signs session tokens (JWT, HS256) with. Empty (temporary): a token is required and its expiry and userId are checked, but its signature is <b>not</b> verified, so it is not secure. <code>off</code>: authentication disabled (development only).</td></tr>
 </table></div>
 <h3>Constants (<code>config/constants.py</code>)</h3>
 <div class="tblwrap"><table>
