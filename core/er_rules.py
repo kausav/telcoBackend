@@ -4,11 +4,17 @@ A rule is ``ErBusinessRule`` (``core.er_models``): one attribute compared with a
 a fixed value. Generation first makes values from the attribute rules, then ``enforce_rules`` repairs the rows that break a business rule
 (it moves the value just far enough, in a repeatable way), and finally ``check_rules`` counts violations from the rows themselves, so the
 answer shown to the person is a measurement, not a promise.
+
+A rule with ``viaRelationship`` reaches across one relationship: the entity is the child and each row is compared with the parent row its
+foreign key points at ("activation is not before the subscription starts"). ``enforce_cross_rules`` repairs those. When several rules bound the same
+attribute (a usage time after the subscription start AND before its end) the value is drawn inside the window they leave, not pushed to one edge;
+if the window is empty for a row the row is left alone and the check reports it.
 """
 from __future__ import annotations
 
 import math
 import random
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -25,7 +31,18 @@ class ErRuleCheck(BaseModel):
     violations: int = Field(..., description="Of those, rows that break the rule")
     repaired: int = Field(0, description="Rows that broke it when first generated and were moved to satisfy it")
     applied: bool = Field(True, description="False when the rule could not be applied to this model (the issues say why); it is then not counted against the data")
+    category: str = Field("rules", description="'temporal' when the rule compares dates or times, else 'rules'")
+    acrossRelationship: bool = Field(False, description="True when each row is compared with its parent row (the rule reaches across a relationship)")
     ok: bool
+
+
+@dataclass(frozen=True)
+class CrossLink:
+    """How a child row finds its parent row: the child's foreign-key column and the parent column it holds (names, not ids)."""
+    child_entity: str
+    child_column: str
+    parent_entity: str
+    parent_column: str
 
 
 def describe(rule: ErBusinessRule, entity: ErEntity) -> str:
@@ -172,8 +189,8 @@ def enforce_rules(model: ErModel, rows: dict[str, list[dict[str, Any]]], familie
     for sweep in range(2):
         for rule in model.rules:
             entity = entities.get(rule.entityId)
-            if entity is None or rule.id in skipped:
-                continue
+            if entity is None or rule.id in skipped or rule.viaRelationship:
+                continue                                                            # rules across a relationship: enforce_cross_rules
             kind, subject, other, why = _resolve(rule, entity, families)
             if kind is None:
                 skipped.add(rule.id)
@@ -195,13 +212,18 @@ def enforce_rules(model: ErModel, rows: dict[str, list[dict[str, Any]]], familie
     return repaired, issues
 
 
-def check_rules(model: ErModel, rows: dict[str, list[dict[str, Any]]], families: dict[str, str], repaired: dict[str, int] | None = None) -> list[ErRuleCheck]:
-    """Count, from the rows, how many break each rule. A rule that cannot be evaluated is reported as not ok."""
+def check_rules(model: ErModel, rows: dict[str, list[dict[str, Any]]], families: dict[str, str], repaired: dict[str, int] | None = None,
+                crosslinks: dict[str, CrossLink] | None = None) -> list[ErRuleCheck]:
+    """Count, from the rows, how many break each rule. A rule that cannot be evaluated is reported as not applied (and not counted against the data)."""
     entities = {e.id: e for e in model.entities}
     out: list[ErRuleCheck] = []
+    indexes: dict[str, dict[Any, dict[str, Any]]] = {}
     for rule in model.rules:
         entity = entities.get(rule.entityId)
         if entity is None:
+            continue
+        if rule.viaRelationship:
+            out.append(_check_cross(rule, entity, model, rows, families, repaired, crosslinks or {}, indexes))
             continue
         kind, subject, other, _why = _resolve(rule, entity, families)
         label = rule.name or describe(rule, entity)
@@ -218,5 +240,174 @@ def check_rules(model: ErModel, rows: dict[str, list[dict[str, Any]]], families:
             if not _holds(rule.op, left, right):
                 violations += 1
         out.append(ErRuleCheck(ruleId=rule.id, name=label, entity=entity.name, evaluated=evaluated, violations=violations,
-                               repaired=(repaired or {}).get(rule.id, 0), ok=violations == 0))
+                               repaired=(repaired or {}).get(rule.id, 0), category="temporal" if kind == "time" else "rules", ok=violations == 0))
     return out
+
+
+# ----------------------------------------------------------------------------------------------------------------------------------
+# Rules across a relationship
+# ----------------------------------------------------------------------------------------------------------------------------------
+
+def _resolve_cross(rule: ErBusinessRule, model: ErModel, families: dict[str, str], crosslinks: dict[str, CrossLink]) -> tuple[str, str, str, CrossLink, float] | str:
+    """(kind, subject column, parent column, link, factor), or the reason the rule cannot be applied."""
+    entities = {e.id: e for e in model.entities}
+    entity = entities.get(rule.entityId)
+    link = crosslinks.get(rule.viaRelationship or "")
+    if entity is None:
+        return "its entity is not in the model"
+    if link is None:
+        return "the relationship it reaches across has no foreign key to follow"
+    if link.child_entity != entity.id:
+        return f"'{entity.name}' is not the child side of that relationship"
+    parent = entities.get(link.parent_entity)
+    subject = next((a for a in entity.attributes if a.id == rule.attributeId), None)
+    other = next((a for a in parent.attributes if a.id == rule.otherAttributeId), None) if parent else None
+    if subject is None or other is None:
+        return "an attribute it names is not in the model"
+    kind = _family(families.get(subject.id, "string"))
+    if _family(families.get(other.id, "string")) != kind:
+        return f"'{subject.name}' and '{other.name}' are not the same kind of value"
+    if kind == "text" and rule.op not in ("=", "!="):
+        return "text can only be compared with = or !="
+    return kind, subject.name, other.name, link, (rule.factor if kind == "number" else 1.0)
+
+
+def _parent_index(link: CrossLink, rows: dict[str, list[dict[str, Any]]], cache: dict[str, dict[Any, dict[str, Any]]]) -> dict[Any, dict[str, Any]]:
+    key = f"{link.parent_entity}|{link.parent_column}"
+    if key not in cache:
+        cache[key] = {r[link.parent_column]: r for r in rows.get(link.parent_entity, []) if r.get(link.parent_column) is not None}
+    return cache[key]
+
+
+def _parent_value(kind: str, factor: float, parent_row: dict[str, Any] | None, column: str) -> Any:
+    if parent_row is None:
+        return None
+    value = _read(kind, parent_row.get(column))
+    return None if value is None else (value * factor if kind == "number" else value)
+
+
+def _check_cross(rule: ErBusinessRule, entity: ErEntity, model: ErModel, rows: dict[str, list[dict[str, Any]]], families: dict[str, str],
+                 repaired: dict[str, int] | None, crosslinks: dict[str, CrossLink], cache: dict[str, dict[Any, dict[str, Any]]]) -> ErRuleCheck:
+    resolved = _resolve_cross(rule, model, families, crosslinks)
+    parent_name = next((e.name for e in model.entities if e.id == (crosslinks.get(rule.viaRelationship or "").parent_entity if crosslinks.get(rule.viaRelationship or "") else "")), "")
+    if isinstance(resolved, str):
+        return ErRuleCheck(ruleId=rule.id, name=rule.name or f"{entity.name}: rule across a relationship", entity=entity.name, evaluated=0, violations=0, repaired=0,
+                           applied=False, acrossRelationship=True, ok=True)
+    kind, subject, parent_column, link, factor = resolved
+    label = rule.name or f"{subject} {rule.op} {parent_name}.{parent_column}" + ("" if factor == 1 else f" x {factor:g}")
+    index = _parent_index(link, rows, cache)
+    evaluated = violations = 0
+    for row in rows.get(entity.id, []):
+        left = _read(kind, row.get(subject))
+        right = _parent_value(kind, factor, index.get(row.get(link.child_column)), parent_column)
+        if left is None or right is None:
+            continue
+        evaluated += 1
+        if not _holds(rule.op, left, right):
+            violations += 1
+    return ErRuleCheck(ruleId=rule.id, name=label, entity=entity.name, evaluated=evaluated, violations=violations, repaired=(repaired or {}).get(rule.id, 0),
+                       category="temporal" if kind == "time" else "rules", acrossRelationship=True, ok=violations == 0)
+
+
+def _step(kind: str, family: str, original: Any) -> Any:
+    """The smallest move that makes a strict comparison hold."""
+    if kind == "time":
+        return timedelta(days=1) if isinstance(original, str) and len(original) == 10 else timedelta(seconds=1)
+    return 1 if family == "integer" else 0.01
+
+
+def _pick_between(kind: str, family: str, low: Any, high: Any, current: Any, rng: random.Random) -> Any | None:
+    """A value from ``low`` to ``high`` (both included), or None when there is none."""
+    if kind == "number":
+        if family == "integer":
+            first, last = math.ceil(low), math.floor(high)
+            return rng.randint(first, last) if first <= last else None
+        value = round(low + (high - low) * rng.random(), 2)
+        value = max(value, math.ceil(low * 100) / 100)
+        value = min(value, math.floor(high * 100) / 100)
+        return value if low <= value <= high else None
+    if isinstance(current, str) and len(current) == 10:                              # a date: whole days
+        first, last = math.ceil((low - datetime(1970, 1, 1, tzinfo=timezone.utc)).total_seconds() / 86400), math.floor((high - datetime(1970, 1, 1, tzinfo=timezone.utc)).total_seconds() / 86400)
+        if first > last:
+            return None
+        return _format_time(current, datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(days=rng.randint(first, last)))
+    seconds = (high - low).total_seconds()
+    return _format_time(current, low + timedelta(seconds=int(seconds * rng.random())))
+
+
+def enforce_cross_rules(model: ErModel, rows: dict[str, list[dict[str, Any]]], families: dict[str, str], seed: int,
+                        crosslinks: dict[str, CrossLink]) -> tuple[dict[str, int], list[ErIssue]]:
+    """Move the child value of rows that break a rule across a relationship. Returns ({rule id: rows repaired}, issues)."""
+    repaired: dict[str, int] = {}
+    issues: list[ErIssue] = []
+    entities = {e.id: e for e in model.entities}
+    cache: dict[str, dict[Any, dict[str, Any]]] = {}
+    groups: dict[tuple[str, str], list[tuple[ErBusinessRule, str, str, CrossLink, float]]] = {}
+    keys = foreign_key_attribute_ids(model)
+    for rule in model.rules:
+        if not rule.viaRelationship:
+            continue
+        entity = entities.get(rule.entityId)
+        if entity is None:
+            continue
+        resolved = _resolve_cross(rule, model, families, crosslinks)
+        if isinstance(resolved, str):
+            issues.append(ErIssue(severity="warning", message=f"Business rule '{rule.name or rule.id}' was not applied: {resolved}.", entityId=entity.id))
+            continue
+        kind, subject, parent_column, link, factor = resolved
+        attr = next(a for a in entity.attributes if a.name == subject)
+        if attr.isPrimaryKey or attr.id in keys:
+            continue
+        groups.setdefault((entity.id, attr.id), []).append((rule, kind, parent_column, link, factor))
+
+    for (entity_id, attribute_id), members in groups.items():
+        entity = entities[entity_id]
+        attr = next(a for a in entity.attributes if a.id == attribute_id)
+        family = families.get(attr.id, "string")
+        kind = members[0][1]
+        for index_in_rows, row in enumerate(rows.get(entity_id, [])):
+            left = _read(kind, row.get(attr.name))
+            if left is None:
+                continue
+            bounds: list[tuple[ErBusinessRule, str, Any]] = []
+            for rule, _kind, parent_column, link, factor in members:
+                right = _parent_value(kind, factor, _parent_index(link, rows, cache).get(row.get(link.child_column)), parent_column)
+                if right is not None:
+                    bounds.append((rule, rule.op, right))
+            broken = [b for b in bounds if not _holds(b[1], left, b[2])]
+            if not broken:
+                continue
+            rng = random.Random(f"{seed}|cross|{entity_id}|{attribute_id}|{index_in_rows}")
+            current = row.get(attr.name)
+            if kind == "text":
+                equal = next((b for b in bounds if b[1] == "="), None)
+                row[attr.name] = equal[2] if equal else f"{current}_x"
+            else:
+                step = _step(kind, family, current)
+                low = high = None
+                for _rule, op, right in bounds:
+                    if op in (">", ">="):
+                        value = right + step if op == ">" else right
+                        low = value if low is None or value > low else low
+                    elif op in ("<", "<="):
+                        value = right - step if op == "<" else right
+                        high = value if high is None or value < high else high
+                    elif op == "=":
+                        low = right if low is None or right > low else low
+                        high = right if high is None or right < high else high
+                if low is not None and high is not None:
+                    new = _pick_between(kind, family, low, high, current, rng)
+                elif low is not None:
+                    new = _repair(kind, ">=", low, current, family, rng)
+                elif high is not None:
+                    new = _repair(kind, "<=", high, current, family, rng)
+                else:                                                               # only "!=" rules are broken
+                    new = _repair(kind, "!=", broken[0][2], current, family, rng)
+                if new is None:
+                    continue                                                        # no value satisfies every bound: left as it is, the check reports it
+                if any(b[1] == "!=" and _read(kind, new) == b[2] for b in bounds):
+                    new = _repair(kind, "!=", next(b[2] for b in bounds if b[1] == "!="), new, family, rng)
+                row[attr.name] = new
+            for rule, _op, _right in broken:
+                repaired[rule.id] = repaired.get(rule.id, 0) + 1
+    return repaired, issues

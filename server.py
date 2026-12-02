@@ -47,7 +47,9 @@ from config.country_metadata import COUNTRY_BASE
 from config.runtime import CORS_ALLOW_ORIGINS, CSV_IMPORT_ALLOW_SOURCE_BACKED, MAX_CSV_BYTES, INDUSTRY_SOURCE_MAX_JSON_BYTES
 from core.agentic_workflow import AgenticSchemaWorkflow, get_agentic_workflow
 from core.er_agent import ErGenerationError, get_er_agent
-from core.er_datagen import ErDataError, ErDataRequest, ErDataResponse, generate_data as generate_er_data
+from core.er_datagen import ErCheckDataRequest, ErDataError, ErDataRequest, ErDataResponse, check_rows as check_er_rows, generate_data as generate_er_data
+from core.er_report import ErDataReport
+from core.er_selfcheck import ErSelfCheckResponse, run_selfcheck as run_er_selfcheck
 from core.er_input import ErInputError, ErInputTooLarge
 from core.er_sample import ErSampleError, ErSampleNotFound, ErSampleRequest, ErSampleResponse, build_sample as build_er_sample
 from core.er_scenarios import ErScenarioError, ErScenarioNotFound
@@ -1152,6 +1154,28 @@ async def er_generate_data(req: ErDataRequest):
     logger.info("[Latency] /er/generate-data entities=%d rows=%d llm=%s ok=%s elapsed_ms=%.1f", len(result.tables), result.totalRows, req.useLlm,
                 result.check.ok, elapsed_ms, extra={"event": "er_generate_data_done", "elapsed_ms": round(elapsed_ms, 1)})
     return result
+
+
+@app.post("/er/check-data", response_model=ErDataReport, tags=["ER model"])
+async def er_check_data(req: ErCheckDataRequest):
+    """Score a set of tables against an ER model: foreign keys, keys and required values, children per parent, business rules, date order.
+
+    Use it on rows from ``/er/generate-data`` after they have been edited, or on tables that came from somewhere else. Send the model and
+    ``rows`` ({entity id: [row as {column name: value}]}). Every check is derived from the model (a new relationship or rule is checked without
+    configuration), measured from the rows, and each category reports a pass rate plus a few offending rows. No LLM is called; nothing is stored.
+    """
+    bind(er_entities=len(req.model.entities), er_check_rows=sum(len(v) for v in req.rows.values()))
+    try:
+        return await run_in_threadpool(check_er_rows, req.model, req.rows)
+    except ErDataError as exc:
+        raise HTTPException(status_code=422, detail={"error": str(exc), "issues": [i.model_dump() for i in exc.issues]}) from exc
+
+
+@app.get("/er/self-check", response_model=ErSelfCheckResponse, tags=["ER model"])
+async def er_self_check():
+    """Run controlled experiments on the generator (exact children per parent, a three-level hierarchy, counts that depend on a parent attribute,
+    dates inside a parent's lifetime, repeatability) and report what was expected and what was found. Built-in models, no input, no LLM, well under a second."""
+    return await run_in_threadpool(run_er_selfcheck)
 
 
 def _prepare_generation_spec(variables: list[dict], meta: dict, *, hint_key: str | None = None) -> dict:

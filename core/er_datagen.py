@@ -14,7 +14,11 @@ The flow of ``generate_data``:
   4. Light cross-column fixes (an end date never before its start date, an e-mail built from the first and last name), then the business rules
      of the model (``core.er_rules``): a row that breaks one is moved just far enough to satisfy it.
   5. The result is checked from the output itself, not from what the generator meant to do: orphans, duplicate keys, empty required values,
-     and how many rows break each business rule.
+     and how many rows break each business rule. ``report`` repeats this as a scorecard and adds the per-parent child counts (``core.er_report``).
+
+A relationship may say how many children each parent gets (``minChildren`` / ``maxChildren``, optionally by a parent attribute: ``core.er_fanout``).
+Then the child's row count is the sum over its parents (it is not asked for), and every foreign key of that link is drawn to match. A rule that
+reaches across a relationship ("activation is not before the subscription starts") is enforced against the parent row the foreign key names.
 
 Two things make the data follow the INPUT without copying it. The scenarios the model was drafted for are read again from the catalog and given to
 the LLM that chooses value rules. And when the model carries a profile of the uploaded columns (``ErAttribute.profile``), a low-variety column
@@ -46,8 +50,10 @@ from config.runtime import (
     ER_DATA_MAX_ROWS_PER_ENTITY,
     ER_DATA_MAX_TOTAL_ROWS,
 )
+from core.er_fanout import FanOut, plan_children, plan_fanouts
 from core.er_models import ErAttribute, ErEntity, ErIssue, ErModel, ErRelationship, has_errors, slug, validate_model
-from core.er_rules import ErRuleCheck, check_rules, enforce_rules
+from core.er_report import ErDataReport, build_report
+from core.er_rules import CrossLink, ErRuleCheck, check_rules, enforce_cross_rules, enforce_rules
 from synth.clock import parse_as_of
 
 logger = logging.getLogger(__name__)
@@ -154,6 +160,7 @@ class ErDataCheck(BaseModel):
 class ErDataResponse(BaseModel):
     tables: list[ErTable]
     check: ErDataCheck
+    report: ErDataReport | None = Field(None, description="The data-quality scorecard: foreign keys, keys, cardinality (children per parent), business rules, date order")
     rules: list[ErFieldRule] = Field(default_factory=list, description="The rule used for every generated attribute")
     issues: list[ErIssue] = Field(default_factory=list)
     seed: int
@@ -775,9 +782,13 @@ def generate_data(request: ErDataRequest, client_factory: Callable[[], Any] | No
     for link in links:
         fk_by_entity.setdefault(link.child.id, {})[link.child_attr.id] = link
     foreign_keys = {a for per in fk_by_entity.values() for a in per}
+    drivers, driver_issues = plan_fanouts(model, links)                          # links that say how many children each parent gets
+    issues += driver_issues
 
     # a child needs parents to point at, unless its foreign key may be empty
     for link in links:
+        if link.child.id in drivers:
+            continue                                                             # its rows come from its parents, one count per parent
         if counts[link.child.id] > 0 and counts[link.parent.id] == 0 and not link.child_attr.isNullable:
             raise ErDataError(f"'{link.child.name}' needs rows of '{link.parent.name}' to point at (its '{link.child_attr.name}' is required), "
                               f"but '{link.parent.name}' has 0 rows.")
@@ -828,10 +839,35 @@ def generate_data(request: ErDataRequest, client_factory: Callable[[], Any] | No
 
     pk_count = {e.id: sum(1 for a in e.attributes if a.isPrimaryKey) for e in model.entities}
 
-    # pass A: every column that is not a foreign key
+    # pass A: every column that is not a foreign key. A child with a children-per-parent setting gets its row count here, from its parents.
     forced_unique: list[str] = []
+    generated: set[str] = set()
+    fan_plans: dict[str, list[tuple[dict[str, Any], int]]] = {}
     for entity in order:
+        driver = drivers.get(entity.id)
+        if driver is not None:
+            if driver.link.parent.id in generated:
+                plan = plan_children(driver, rows[driver.link.parent.id], seed)
+                n_planned = sum(c for _row, c in plan)
+                if n_planned > ER_DATA_MAX_ROWS_PER_ENTITY:
+                    raise ErDataError(f"'{entity.name}' would have {n_planned:,} rows from the children-per-parent setting of "
+                                      f"'{driver.link.relationship.name or driver.link.parent.name}'; the most one table can have is {ER_DATA_MAX_ROWS_PER_ENTITY:,}. "
+                                      "Lower the number of children or the number of parent rows.")
+                asked = request.rowCounts.get(entity.id)
+                if asked is not None and int(asked) != n_planned:
+                    issues.append(ErIssue(severity="warning", message=f"'{entity.name}' has {n_planned:,} rows: its number follows the children-per-parent setting, "
+                                          f"so the {int(asked):,} asked for was not used.", entityId=entity.id))
+                counts[entity.id] = n_planned
+                rows[entity.id] = [{} for _ in range(n_planned)]
+                fan_plans[driver.link.relationship.id] = plan
+                if sum(counts.values()) > ER_DATA_MAX_TOTAL_ROWS:
+                    raise ErDataError(f"{sum(counts.values()):,} rows in total is more than the {ER_DATA_MAX_TOTAL_ROWS:,} allowed in one request "
+                                      f"(the children-per-parent settings multiply down the chain). Lower the number of children or parent rows.")
+            else:
+                issues.append(ErIssue(severity="warning", message=f"'{entity.name}' is generated before its parent '{driver.link.parent.name}' (the model has a cycle), "
+                                      "so its children-per-parent setting was not used.", entityId=entity.id))
         n = counts[entity.id]
+        generated.add(entity.id)
         for attribute in entity.attributes:
             if attribute.id in fk_by_entity.get(entity.id, {}):
                 continue
@@ -864,7 +900,15 @@ def generate_data(request: ErDataRequest, client_factory: Callable[[], Any] | No
         for attribute in entity.attributes:
             link = fk_by_entity.get(entity.id, {}).get(attribute.id)
             if link is not None:
-                _fill_foreign_key(link, rows, random.Random(f"{seed}|{entity.id}|{attribute.id}|fk"), request.nullRate)
+                plan = fan_plans.get(link.relationship.id)
+                fk_rng = random.Random(f"{seed}|{entity.id}|{attribute.id}|fk")
+                if plan is not None:
+                    padded = _fill_fanout_foreign_key(link, rows, plan, fk_rng)
+                    if padded:
+                        issues.append(ErIssue(severity="warning", message=f"{padded} row(s) of '{entity.name}' were pointed at other parents because the parent they were planned for "
+                                              "was removed or had no key, so a few parents may have more children than the setting allows.", entityId=entity.id))
+                else:
+                    _fill_foreign_key(link, rows, fk_rng, request.nullRate)
         dropped = _enforce_composite_key(entity, rows[entity.id])                    # before its children read its keys
         if dropped:
             issues.append(ErIssue(severity="warning", message=f"{dropped} row(s) of '{entity.name}' were removed because the combination of its key columns repeated.", entityId=entity.id))
@@ -874,18 +918,25 @@ def generate_data(request: ErDataRequest, client_factory: Callable[[], Any] | No
         _tidy_row_logic(entity, rows[entity.id], rules, fk_by_entity.get(entity.id, {}))
 
     families = {a.id: base_type(a.dataType) for e in model.entities for a in e.attributes}
-    repaired, rule_issues = enforce_rules(model, rows, families, seed)
-    issues += rule_issues
+    crosslinks = {l.relationship.id: CrossLink(l.child.id, l.child_attr.name, l.parent.id, l.parent_attr.name) for l in links}
+    # Rules across a relationship, then rules inside one entity, then across again: a repair of one kind can disturb the other, and the last sweep settles it.
+    repaired, cross_issues = enforce_cross_rules(model, rows, families, seed, crosslinks)
+    own_repaired, rule_issues = enforce_rules(model, rows, families, seed)
+    again, _ignored = enforce_cross_rules(model, rows, families, seed, crosslinks)
+    for rule_id, number in (*own_repaired.items(), *again.items()):
+        repaired[rule_id] = repaired.get(rule_id, 0) + number
+    issues += cross_issues + rule_issues
 
     tables = [ErTable(
         entityId=e.id, entityName=e.name, rowCount=len(rows[e.id]), rows=rows[e.id],
         columns=[ErColumn(attributeId=a.id, name=a.name, dataType=a.dataType, isPrimaryKey=a.isPrimaryKey, isForeignKey=a.id in fk_by_entity.get(e.id, {})) for a in e.attributes],
     ) for e in model.entities]
-    check = verify(model, links, rows, families=families, repaired=repaired)
+    check = verify(model, links, rows, families=families, repaired=repaired, crosslinks=crosslinks)
+    report = build_report(model, links, drivers, rows, families, repaired, crosslinks)
     if not check.ok:
         logger.error("ER data failed its own integrity check: %s", check.model_dump(), extra={"event": "er_data_integrity_failed"})
     return ErDataResponse(
-        tables=tables, check=check, rules=[rules[a.id] for e in model.entities for a in e.attributes], issues=issues, seed=seed,
+        tables=tables, check=check, report=report, rules=[rules[a.id] for e in model.entities for a in e.attributes], issues=issues, seed=seed,
         asOf=as_of.strftime("%Y-%m-%dT%H:%M:%SZ"), totalRows=sum(t.rowCount for t in tables), rulesFrom=rules_from,
         scenariosUsed=scenarios_used if request.useLlm else [], profileUsed=profile_used,
     )
@@ -925,6 +976,29 @@ def _fill_foreign_key(link: Link, rows: dict[str, list[dict[str, Any]]], rng: ra
         r[column] = picks[i] if i < len(picks) else None
         if nullable and null_rate and rng.random() < null_rate:
             r[column] = None
+
+
+def _fill_fanout_foreign_key(link: Link, rows: dict[str, list[dict[str, Any]]], plan: list[tuple[dict[str, Any], int]], rng: random.Random) -> int:
+    """Point each parent's planned number of child rows at it. Returns how many child rows had to be pointed elsewhere (0 in the normal case).
+
+    ``plan`` was made from the parent rows before their keys were final; a parent row that has since been removed (a repeated composite key) or has no
+    key cannot be pointed at, so its children go to other parents instead of becoming orphans.
+    """
+    child_rows = rows[link.child.id]
+    alive = {id(r) for r in rows[link.parent.id]}
+    picks: list[Any] = []
+    for parent_row, count in plan:
+        key = parent_row.get(link.parent_attr.name)
+        if id(parent_row) in alive and key is not None:
+            picks.extend([key] * count)
+    keys = [r[link.parent_attr.name] for r in rows[link.parent.id] if r.get(link.parent_attr.name) is not None]
+    short = len(child_rows) - len(picks)
+    if short > 0:
+        picks.extend(rng.choices(keys, k=short) if keys else [None] * short)
+    rng.shuffle(picks)
+    for row, key in zip(child_rows, picks):
+        row[link.child_attr.name] = key
+    return max(0, short)
 
 
 def _tidy_row_logic(entity: ErEntity, entity_rows: list[dict[str, Any]], rules: dict[str, ErFieldRule], foreign: dict[str, Link]) -> None:
@@ -973,7 +1047,7 @@ def _enforce_composite_key(entity: ErEntity, entity_rows: list[dict[str, Any]]) 
 
 
 def verify(model: ErModel, links: list[Link], rows: dict[str, list[dict[str, Any]]], *, families: dict[str, str] | None = None,
-           repaired: dict[str, int] | None = None) -> ErDataCheck:
+           repaired: dict[str, int] | None = None, crosslinks: dict[str, CrossLink] | None = None) -> ErDataCheck:
     """Check the OUTPUT: every foreign key has a parent, keys and unique columns do not repeat, required values are present, business rules hold."""
     checks: list[ErLinkCheck] = []
     for link in links:
@@ -1001,6 +1075,36 @@ def verify(model: ErModel, links: list[Link], rows: dict[str, list[dict[str, Any
             if (not a.isNullable or a.isPrimaryKey) and any(r.get(a.name) is None for r in entity_rows):
                 empty.append(f"{entity.name}.{a.name}")
     families = families if families is not None else {a.id: base_type(a.dataType) for e in model.entities for a in e.attributes}
-    rule_checks = check_rules(model, rows, families, repaired)
+    rule_checks = check_rules(model, rows, families, repaired, crosslinks)
     return ErDataCheck(ok=all(c.ok for c in checks) and not duplicates and not empty and all(r.ok for r in rule_checks), links=checks, duplicateKeys=duplicates,
                        emptyRequired=empty, ruleChecks=rule_checks)
+
+
+class ErCheckDataRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    model: ErModel
+    rows: dict[str, list[dict[str, Any]]] = Field(..., description="Rows per entity id, each row an object keyed by column name (the shape of 'tables[].rows' from /er/generate-data)")
+
+
+def check_rows(model: ErModel, rows: dict[str, list[dict[str, Any]]]) -> ErDataReport:
+    """The data report for rows that were NOT made by ``generate_data`` (a person's own tables, or edited ones): the same checks, run on the rows.
+
+    ``rows`` is {entity id: [row as {column name: value}]}. Raises ``ErDataError`` for a model with errors or rows for an entity that is not in it.
+    """
+    problems = validate_model(model)
+    if has_errors(problems) or not model.entities:
+        raise ErDataError("The model has errors; fix them first.", [p for p in problems if p.severity == "error"] or
+                          [ErIssue(severity="error", message="The model has no entities.")])
+    known = {e.id for e in model.entities}
+    unknown = [k for k in rows if k not in known]
+    if unknown:
+        raise ErDataError(f"Rows were sent for entities that are not in the model: {', '.join(unknown[:5])}.")
+    full = {e.id: list(rows.get(e.id, [])) for e in model.entities}
+    total = sum(len(v) for v in full.values())
+    if total > ER_DATA_MAX_TOTAL_ROWS or any(len(v) > ER_DATA_MAX_ROWS_PER_ENTITY for v in full.values()):
+        raise ErDataError(f"At most {ER_DATA_MAX_ROWS_PER_ENTITY:,} rows per table and {ER_DATA_MAX_TOTAL_ROWS:,} in total can be checked at once.")
+    links, _ = build_links(model)
+    drivers, _ = plan_fanouts(model, links)
+    families = {a.id: base_type(a.dataType) for e in model.entities for a in e.attributes}
+    crosslinks = {l.relationship.id: CrossLink(l.child.id, l.child_attr.name, l.parent.id, l.parent_attr.name) for l in links}
+    return build_report(model, links, drivers, full, families, None, crosslinks)

@@ -20,6 +20,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from config.runtime import (
+    ER_FANOUT_MAX,
+    ER_FANOUT_MAX_GROUPS,
     ER_MAX_ATTRIBUTES,
     ER_MAX_ENTITIES,
     ER_MAX_RULES,
@@ -89,6 +91,11 @@ class ErBusinessRule(BaseModel):
     "Loan amount is at most 10 x income" is ``loan_amount <= income x 10``; "age is at least 18" is ``age >= 18``;
     "delivery is not before the order" is ``delivered_at >= ordered_at``. Both attributes belong to the same entity. A key or a
     foreign key cannot be the subject of a rule (it is generated to be unique and to point at a real parent).
+
+    A rule can also reach across one relationship: with ``viaRelationship`` set, the entity is the child, ``otherAttributeId`` belongs to its
+    parent, and each row is compared with the parent row its foreign key points at. "A SIM is activated on or after its subscription starts"
+    is ``activation_date >= start_date`` via the subscription link; "usage falls inside the subscription" is two such rules (``>=`` the start,
+    ``<=`` the end).
     """
     model_config = _LOOSE
     id: str = ""
@@ -100,6 +107,8 @@ class ErBusinessRule(BaseModel):
     value: float | str | None = None
     factor: float = 1.0
     description: str = ""
+    viaRelationship: str | None = Field(None, description="Id of a relationship that leads from this entity (the child) to its parent; "
+                                                          "otherAttributeId is then an attribute of that parent")
 
 
 class ErAttribute(BaseModel):
@@ -126,7 +135,23 @@ class ErEntity(BaseModel):
     kind: str = Field("", description="Reserved for model styles that give entities a role (a fact or a dimension in a snowflake model). Empty for 'er'")
 
 
+class ErFanOutGroup(BaseModel):
+    """For parents whose ``fanOutBy`` attribute equals ``value``: how many children each one gets (both ends included)."""
+    model_config = _LOOSE
+    value: Any = None
+    minChildren: int = Field(1, ge=0, le=ER_FANOUT_MAX)
+    maxChildren: int = Field(1, ge=0, le=ER_FANOUT_MAX)
+
+
 class ErRelationship(BaseModel):
+    """A link between two entities.
+
+    ``minChildren`` / ``maxChildren`` (both or neither) say how many child rows each parent row gets, both ends included: 2 and 2 is
+    "exactly two", 1 and 3 is "one to three". Without them the number of children follows the child entity's row count, spread unevenly.
+    ``fanOutBy`` (an attribute of the parent) with ``fanOutGroups`` lets the answer depend on the parent: "prepaid customers have one
+    subscription, postpaid have two to four". A parent whose value matches no group uses ``minChildren`` / ``maxChildren``.
+    The child entity's row count is then the sum over its parents, so it is not asked for separately.
+    """
     model_config = _LOOSE
     id: str = ""
     name: str = ""
@@ -135,6 +160,10 @@ class ErRelationship(BaseModel):
     fromAttribute: str | None = None
     toAttribute: str | None = None
     cardinality: Cardinality = "one_to_many"
+    minChildren: int | None = Field(None, ge=0, le=ER_FANOUT_MAX)
+    maxChildren: int | None = Field(None, ge=0, le=ER_FANOUT_MAX)
+    fanOutBy: str | None = Field(None, description="Id of the parent's attribute that decides the number of children")
+    fanOutGroups: list[ErFanOutGroup] = Field(default_factory=list, max_length=ER_FANOUT_MAX_GROUPS)
 
 
 class ErModel(BaseModel):
@@ -219,6 +248,15 @@ def foreign_key_attribute_ids(model: ErModel) -> set[str]:
         elif rel.cardinality == "many_to_one" and rel.fromAttribute:
             ids.add(rel.fromAttribute)
     return ids
+
+
+def relationship_ends(rel: ErRelationship) -> tuple[str, str] | None:
+    """(parent entity id, child entity id) of a relationship: the child holds the foreign key. None for many-to-many (no foreign key)."""
+    if rel.cardinality in ("one_to_many", "one_to_one"):
+        return rel.fromEntity, rel.toEntity
+    if rel.cardinality == "many_to_one":
+        return rel.toEntity, rel.fromEntity
+    return None
 
 
 def ensure_ids(model: ErModel) -> ErModel:
@@ -340,6 +378,35 @@ def validate_model(model: ErModel) -> list[ErIssue]:
             add("warning", f"Relationship '{label}' does not say which attribute is the foreign key.", path, relationship=rel.id)
         if rel.cardinality == "many_to_many":
             add("warning", f"Relationship '{label}' is many-to-many; as tables it needs a junction entity.", path, relationship=rel.id)
+        if rel.minChildren is not None or rel.maxChildren is not None or rel.fanOutBy or rel.fanOutGroups:
+            if rel.cardinality in ("one_to_one", "many_to_many"):
+                add("warning", f"Relationship '{label}': a number of children per parent only applies to one-to-many links, so it is ignored.", path, relationship=rel.id)
+            else:
+                parent_entity = source if rel.cardinality == "one_to_many" else target
+                if (rel.minChildren is None) != (rel.maxChildren is None):
+                    add("error", f"Relationship '{label}': set both the fewest and the most children per parent (the same number for exactly that many).", path, relationship=rel.id)
+                elif rel.minChildren is not None and rel.maxChildren is not None and rel.minChildren > rel.maxChildren:
+                    add("error", f"Relationship '{label}': the fewest children per parent ({rel.minChildren}) is more than the most ({rel.maxChildren}).", path, relationship=rel.id)
+                if rel.fanOutBy or rel.fanOutGroups:
+                    by = next((a for a in parent_entity.attributes if a.id == rel.fanOutBy), None) if rel.fanOutBy else None
+                    if not rel.fanOutBy:
+                        add("error", f"Relationship '{label}' has groups but no attribute of '{parent_entity.name}' to group by.", path, relationship=rel.id)
+                    elif by is None:
+                        add("error", f"Relationship '{label}' groups by an attribute that is not in '{parent_entity.name}'.", path, relationship=rel.id)
+                    elif by.isPrimaryKey or by.id in foreign_key_attribute_ids(model):
+                        add("error", f"Relationship '{label}' cannot group by '{by.name}': it is a key.", path, relationship=rel.id)
+                    if rel.fanOutBy and not rel.fanOutGroups:
+                        add("warning", f"Relationship '{label}' names an attribute to group by but no groups, so the group setting is ignored.", path, relationship=rel.id)
+                    seen_values: set[str] = set()
+                    for group in rel.fanOutGroups:
+                        if group.value is None or str(group.value).strip() == "":
+                            add("error", f"Relationship '{label}' has a group with no value.", path, relationship=rel.id)
+                        elif str(group.value) in seen_values:
+                            add("warning", f"Relationship '{label}' lists the value '{group.value}' twice; the first group is used.", path, relationship=rel.id)
+                        else:
+                            seen_values.add(str(group.value))
+                        if group.minChildren > group.maxChildren:
+                            add("error", f"Relationship '{label}': for '{group.value}' the fewest children ({group.minChildren}) is more than the most ({group.maxChildren}).", path, relationship=rel.id)
         fk_pair = all_attribute_ids.get(rel.fromAttribute or ""), all_attribute_ids.get(rel.toAttribute or "")
         if fk_pair[0] and fk_pair[1]:
             left, right = fk_pair[0][1].dataType.strip().lower(), fk_pair[1][1].dataType.strip().lower()
@@ -363,7 +430,18 @@ def validate_model(model: ErModel) -> list[ErIssue]:
             add("error", f"Business rule '{label}' names an attribute that is not in the model.", path, entity=rule.entityId or None)
             continue
         other = None
-        if rule.otherAttributeId:
+        if rule.viaRelationship:
+            via = next((r for r in model.relationships if r.id == rule.viaRelationship), None)
+            ends = relationship_ends(via) if via else None
+            if via is None or ends is None or ends[1] != entity.id:
+                add("error", f"Business rule '{label}' reaches across a relationship that does not lead from '{entity.name}' to its parent.", path, entity=entity.id)
+                continue
+            parent = entity_by_id.get(ends[0])
+            other = next((a for a in parent.attributes if a.id == rule.otherAttributeId), None) if parent and rule.otherAttributeId else None
+            if other is None:
+                add("error", f"Business rule '{label}' compares with an attribute that is not in the parent '{parent.name if parent else '?'}'.", path, entity=entity.id)
+                continue
+        elif rule.otherAttributeId:
             other = next((a for a in entity.attributes if a.id == rule.otherAttributeId), None)
             if other is None:
                 add("error", f"Business rule '{label}' compares with an attribute that is not in '{entity.name}'.", path, entity=entity.id)
