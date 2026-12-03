@@ -34,7 +34,7 @@ except OSError as exc:
 
 CORS_ALLOW_ORIGINS = list(_c.CORS_ALLOW_ORIGINS)
 
-# Session-token verification. The ModelOS platform signs a JWT (HS256) for the signed-in user and sends it with the user to this service;
+# Session-token verification. The ModelOS platform signs a JWT (HS256) for the signed-in user and sets it in the JWT_COOKIE_NAME cookie, which the browser sends to this service;
 # JWT_SECRET is the shared signing secret. Unset: authentication stays ON and no token can be verified (every protected request is
 # refused until the variable is set). "off" switches authentication off (local development only).
 _raw_secret = os.getenv("JWT_SECRET", "").strip()
@@ -43,6 +43,7 @@ JWT_SECRET = "" if API_AUTH_DISABLED else _raw_secret
 JWT_ALGORITHMS = tuple(_c.JWT_ALGORITHMS)
 JWT_USER_ID_CLAIM = _c.JWT_USER_ID_CLAIM
 JWT_EMAIL_CLAIM = _c.JWT_EMAIL_CLAIM
+JWT_COOKIE_NAME = _c.JWT_COOKIE_NAME
 JWT_LEEWAY_SECONDS = _c.JWT_LEEWAY_SECONDS
 JWT_MIN_LENGTH = _c.JWT_MIN_LENGTH
 JWT_WEAK = bool(JWT_SECRET) and len(JWT_SECRET.encode("utf-8")) < JWT_MIN_LENGTH     # a flag only: the value itself is never passed to a log call

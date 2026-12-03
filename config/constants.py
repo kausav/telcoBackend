@@ -44,6 +44,7 @@ API_AUTH_PROTECT_DOCS = False                                            # True:
 JWT_ALGORITHMS = ("HS256",)                                              # the only signing algorithm accepted ("none" and RS*/ES* are refused)
 JWT_USER_ID_CLAIM = "userId"                                             # claim holding the platform's user id (required)
 JWT_EMAIL_CLAIM = "email"                                                # claim holding the user's e-mail (optional; shown in the UI, never logged)
+JWT_COOKIE_NAME = "modelos_access_token"                                 # the cookie the platform sets with the session token; the browser sends it on every call
 JWT_LEEWAY_SECONDS = 30                                                  # clock skew tolerated between the platform pod and this one
 JWT_MIN_LENGTH = 32                                                      # a signing secret shorter than this many bytes is accepted but logged as a warning
 RUNTIME_DATA_DIR = "runtime_data"                                        # relative to the project root, or absolute
