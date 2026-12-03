@@ -90,7 +90,8 @@ def _clean_dict(d: dict) -> dict:
         cleaned[k] = v
     return cleaned
 
-from core.path_prefix import StripPrefixMiddleware
+from core.api_docs import mount_docs, with_prefix_server
+from core.path_prefix import URL_PREFIX, StripPrefixMiddleware
 from core.ui_static import mount_ui, serve_index_if_browser
 from core.api_auth import api_token_middleware, current_user, enabled as auth_enabled, log_startup as log_auth_startup, openapi_security
 from core.error_handlers import (
@@ -131,6 +132,8 @@ app = FastAPI(
     title="Telco Agentic SDG",
     version="2.14.2",
     lifespan=lifespan,
+    docs_url=None,                           # the interactive docs are served by core.api_docs, which knows about the path prefix
+    redoc_url=None,
     responses={
         400: {"model": ErrorResponse},
         404: {"model": ErrorResponse},
@@ -194,11 +197,12 @@ def _custom_openapi():
                 },
             }
 
-    app.openapi_schema = openapi_security(schema)
+    app.openapi_schema = with_prefix_server(openapi_security(schema))
     return app.openapi_schema
 
 
 app.openapi = _custom_openapi
+mount_docs(app)
 
 
 # Registered first, so it runs inside the trace middleware (the 401 carries the request id) and inside CORS (the 401 carries
@@ -324,7 +328,7 @@ def root(request: Request):
     page = serve_index_if_browser(request)
     if page is not None:
         return page
-    return {"success": True, "status": "ok", "version": app.version}
+    return {"success": True, "status": "ok", "version": app.version, "docs": f"{URL_PREFIX}/docs" if URL_PREFIX else "docs"}   # "docs" is relative: it resolves next to /health, under whatever path the caller used
 
 
 @app.get("/health")
