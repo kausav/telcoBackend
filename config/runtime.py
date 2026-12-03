@@ -34,7 +34,7 @@ except OSError as exc:
 
 CORS_ALLOW_ORIGINS = list(_c.CORS_ALLOW_ORIGINS)
 
-# Session-token verification. The ModelOS platform signs a JWT (HS256) for the signed-in user and sends it with the user to this service;
+# Session-token verification. The ModelOS platform signs a JWT (HS256) for the signed-in user and sets it in the JWT_COOKIE_NAME cookie, which the browser sends to this service;
 # JWT_SECRET is the shared signing secret.
 #   a value  -> every token's signature is verified with it (the secure setting).
 #   empty/unset -> TEMPORARY, until the platform's signing secret is available: a token is still REQUIRED and its format, expiry and userId are
@@ -47,11 +47,15 @@ API_AUTH_UNVERIFIED = not API_AUTH_DISABLED and JWT_SECRET == ""
 JWT_ALGORITHMS = tuple(_c.JWT_ALGORITHMS)
 JWT_USER_ID_CLAIM = _c.JWT_USER_ID_CLAIM
 JWT_EMAIL_CLAIM = _c.JWT_EMAIL_CLAIM
+JWT_COOKIE_NAME = _c.JWT_COOKIE_NAME
 JWT_LEEWAY_SECONDS = _c.JWT_LEEWAY_SECONDS
 JWT_MIN_LENGTH = _c.JWT_MIN_LENGTH
 JWT_WEAK = bool(JWT_SECRET) and len(JWT_SECRET.encode("utf-8")) < JWT_MIN_LENGTH     # a flag only: the value itself is never passed to a log call
 API_AUTH_PUBLIC_PATHS = tuple(_c.API_AUTH_PUBLIC_PATHS)
 API_AUTH_PROTECT_DOCS = _c.API_AUTH_PROTECT_DOCS
+DOCS_SWAGGER_JS_URL = _c.DOCS_SWAGGER_JS_URL
+DOCS_SWAGGER_CSS_URL = _c.DOCS_SWAGGER_CSS_URL
+DOCS_REDOC_JS_URL = _c.DOCS_REDOC_JS_URL
 
 MAX_CSV_BYTES = _c.MAX_CSV_BYTES
 CSV_IMPORT_ALLOW_SOURCE_BACKED = bool(_c.CSV_IMPORT_ALLOW_SOURCE_BACKED)

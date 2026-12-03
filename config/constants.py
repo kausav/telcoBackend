@@ -41,9 +41,15 @@ DRAFT_TTL_SECONDS = 86_400
 CORS_ALLOW_ORIGINS = ["http://localhost:3000", "http://localhost:5173"]   # add the UI's origin here when it is served elsewhere
 API_AUTH_PUBLIC_PATHS = ("/", "/health", "/ready", "/auth/config")       # never need a session token (probes, and the page asking how to sign in)
 API_AUTH_PROTECT_DOCS = False                                            # True: the interactive docs need a session token as well
+# The interactive docs (/docs, /redoc) load their scripts and styles from a public CDN by default. On a network that cannot reach it the page stays blank:
+# set these to copies the network can reach (an internal mirror, or the same files served by your own host). Empty = FastAPI's default CDN address.
+DOCS_SWAGGER_JS_URL = ""
+DOCS_SWAGGER_CSS_URL = ""
+DOCS_REDOC_JS_URL = ""
 JWT_ALGORITHMS = ("HS256",)                                              # the only signing algorithm accepted ("none" and RS*/ES* are refused)
 JWT_USER_ID_CLAIM = "userId"                                             # claim holding the platform's user id (required)
 JWT_EMAIL_CLAIM = "email"                                                # claim holding the user's e-mail (optional; shown in the UI, never logged)
+JWT_COOKIE_NAME = "modelos_access_token"                                 # the cookie the platform sets with the session token; the browser sends it on every call
 JWT_LEEWAY_SECONDS = 30                                                  # clock skew tolerated between the platform pod and this one
 JWT_MIN_LENGTH = 32                                                      # a signing secret shorter than this many bytes is accepted but logged as a warning
 RUNTIME_DATA_DIR = "runtime_data"                                        # relative to the project root, or absolute

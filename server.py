@@ -93,7 +93,7 @@ def _clean_dict(d: dict) -> dict:
 from core.api_docs import mount_docs, with_prefix_server
 from core.path_prefix import URL_PREFIX, StripPrefixMiddleware
 from core.ui_static import mount_ui, serve_index_if_browser
-from core.api_auth import api_token_middleware, current_user, enabled as auth_enabled, log_startup as log_auth_startup, openapi_security
+from core.api_auth import PROBLEM_HEADER, api_token_middleware, current_user, enabled as auth_enabled, log_startup as log_auth_startup, openapi_security
 from core.error_handlers import (
     http_exception_handler,
     request_validation_exception_handler,
@@ -216,9 +216,10 @@ app.middleware("http")(api_token_middleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ALLOW_ORIGINS,
+    allow_credentials=True,                  # the session cookie travels with calls from a UI served on another (listed) address
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-Request-ID"],
-    expose_headers=["X-Request-ID", "X-Trace-ID"],
+    expose_headers=["X-Request-ID", "X-Trace-ID", PROBLEM_HEADER],
 )
 
 # Compress large JSON generation/proposal responses to reduce transfer time without changing payload semantics.
@@ -345,7 +346,7 @@ def auth_config():
 
 @app.get("/auth/me")
 def auth_me(request: Request):
-    """The user the session token belongs to. The middleware has already verified the token (401 otherwise)."""
+    """The user the session cookie (or bearer token) belongs to. The middleware has already verified it (401 otherwise)."""
     user = current_user(request)
     if user is None:                       # authentication is switched off (JWT_SECRET=off): there is no signed-in user
         return {"success": True, "authenticated": False, "user": None}

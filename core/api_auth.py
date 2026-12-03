@@ -1,11 +1,16 @@
 """Session-token authentication.
 
-The ModelOS platform signs a JWT (HS256) for the signed-in user and sends the user to this service with it. The web UI keeps the token
-for the browser session and sends it as ``Authorization: Bearer <token>``; this module verifies it on every protected request.
+The ModelOS platform signs a JWT (HS256) for the signed-in user and sets it in the ``modelos_access_token`` cookie. The browser sends that
+cookie with every call the web UI makes, so no code in the page handles the token. ``Authorization: Bearer <token>`` is accepted as well
+(it wins when both are present), for tools such as the interactive docs, scripts and local development. This module verifies the token on every
+protected request.
 
 A token is accepted only when all of these hold:
   * the signature matches ``JWT_SECRET`` and the algorithm is HS256 (``none`` and every other algorithm are refused);
   * it carries an ``exp`` that has not passed (a small clock-skew leeway applies) and a non-empty ``userId``.
+
+Because a cookie is sent by the browser on its own, a write (POST, PATCH, DELETE...) that arrives with only the cookie is refused when the
+browser says the request was started by another site (``Sec-Fetch-Site: cross-site``). Calls that send the Authorization header are not affected.
 
 The verified user is placed on ``request.state.user`` and its id is added to every later log line of the request. The token itself and the
 e-mail address are never logged. Probes (``/health``, ``/ready``), ``/auth/config``, CORS preflight requests and the web UI's own files
@@ -26,7 +31,7 @@ from fastapi.responses import JSONResponse
 
 from config.runtime import (
     API_AUTH_DISABLED, API_AUTH_PROTECT_DOCS, API_AUTH_UNVERIFIED, API_AUTH_PUBLIC_PATHS, JWT_ALGORITHMS, JWT_EMAIL_CLAIM, JWT_LEEWAY_SECONDS,
-    JWT_MIN_LENGTH, JWT_SECRET, JWT_USER_ID_CLAIM, JWT_WEAK,
+    JWT_COOKIE_NAME, JWT_MIN_LENGTH, JWT_SECRET, JWT_USER_ID_CLAIM, JWT_WEAK,
 )
 from core.error_handlers import _json_response
 from core.api_docs import doc_paths
@@ -39,7 +44,10 @@ logger = logging.getLogger(__name__)
 DOC_PATHS = doc_paths()                    # /docs, /redoc, /openapi.json, and the same under each UI address (/source/docs...)
 
 # Fixed, caller-safe wording: what is wrong with a token is logged, never echoed back.
-_MESSAGE_MISSING = "Sign in through ModelOS to use this service: a session token is required (Authorization: Bearer <token>)."
+_MESSAGE_MISSING = "Sign in through ModelOS to use this service: no ModelOS session was found. Open Source from ModelOS."
+_MESSAGE_CROSS_SITE = "This request was started from another website and was refused. Open Source from ModelOS and try again."
+# Sent with every 401 so the page can say what happened without reading the token (the cookie is not visible to it).
+PROBLEM_HEADER = "X-Session-Problem"                        # missing | expired | invalid
 _MESSAGE_EXPIRED = "Your ModelOS session has expired. Return to ModelOS and open Source again."
 _MESSAGE_INVALID = "Your ModelOS session could not be verified. Return to ModelOS and open Source again."
 
@@ -68,6 +76,34 @@ def bearer_token(request: Request) -> str:
     """The token from ``Authorization: Bearer <token>``; "" when there is none."""
     header = str(request.headers.get("Authorization") or "").strip()
     return header[7:].strip() if header[:7].lower() == "bearer " else ""
+
+
+def cookie_token(request: Request) -> str:
+    """The token from the ModelOS session cookie; "" when there is none. A value wrapped in quotes or prefixed ``Bearer `` is accepted."""
+    value = str(request.cookies.get(JWT_COOKIE_NAME) or "").strip().strip('"').strip()
+    return value[7:].strip() if value[:7].lower() == "bearer " else value
+
+
+def session_token(request: Request) -> tuple[str, str]:
+    """The token to verify and where it came from: ``("<token>", "header" | "cookie")``, or ``("", "")``. The header wins over the cookie."""
+    token = bearer_token(request)
+    if token:
+        return token, "header"
+    token = cookie_token(request)
+    return (token, "cookie") if token else ("", "")
+
+
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+def cross_site_write(request: Request) -> bool:
+    """True for a write that a browser started from another website. Browsers state this in ``Sec-Fetch-Site``; other clients leave it out."""
+    return request.method.upper() not in _SAFE_METHODS and str(request.headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site"
+
+
+def problem_word(reason: str) -> str:
+    """The three words the page understands, whatever the log reason is."""
+    return reason if reason in {"missing", "expired"} else "invalid"
 
 
 def verify_token(token: str, *, secret: str | None = None) -> SessionUser:
@@ -106,19 +142,24 @@ def needs_token(request: Request) -> bool:
     return True
 
 
-def _unauthorized(request: Request, message: str) -> JSONResponse:
+def _unauthorized(request: Request, message: str, reason: str = "invalid") -> JSONResponse:
     response = _json_response(request, 401, ErrorCode.UNAUTHORIZED, message)
     response.headers["WWW-Authenticate"] = 'Bearer realm="modelos"'
+    response.headers[PROBLEM_HEADER] = problem_word(reason)
     return response
 
 
 async def api_token_middleware(request: Request, call_next):
     if needs_token(request):
+        token, source = session_token(request)
+        if source == "cookie" and cross_site_write(request):
+            logger.info("Request refused: write started from another site")
+            return _json_response(request, 403, ErrorCode.FORBIDDEN, _MESSAGE_CROSS_SITE)
         try:
-            user = verify_token(bearer_token(request))
+            user = verify_token(token)
         except AuthError as exc:
             logger.info("Request refused: session token %s", exc.reason)
-            return _unauthorized(request, exc.message)
+            return _unauthorized(request, exc.message, exc.reason)
         request.state.user = user
         bind(user_id=user.user_id)
     return await call_next(request)
@@ -139,7 +180,7 @@ def log_startup() -> None:
         return
     if JWT_WEAK:
         logger.warning("The configured JWT signing value is shorter than %d bytes: use the full-length value the platform signs with", JWT_MIN_LENGTH)
-    logger.info("API authentication: ModelOS session token required (%s)", "/".join(JWT_ALGORITHMS))
+    logger.info("API authentication: ModelOS session token required (%s), read from the %s cookie or the Authorization header", "/".join(JWT_ALGORITHMS), JWT_COOKIE_NAME)
 
 
 def openapi_security(schema: dict) -> dict:
@@ -148,6 +189,6 @@ def openapi_security(schema: dict) -> dict:
         return schema
     components = schema.setdefault("components", {})
     components.setdefault("securitySchemes", {})["BearerAuth"] = {
-        "type": "http", "scheme": "bearer", "bearerFormat": "JWT", "description": "ModelOS session token (JWT)"}
+        "type": "http", "scheme": "bearer", "bearerFormat": "JWT", "description": f"ModelOS session token (JWT). Not needed in a browser that is signed in to ModelOS: its {JWT_COOKIE_NAME} cookie is sent automatically."}
     schema["security"] = [{"BearerAuth": []}]
     return schema
