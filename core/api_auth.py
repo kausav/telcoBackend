@@ -26,6 +26,7 @@ from config.runtime import (
     API_AUTH_DISABLED, API_AUTH_PROTECT_DOCS, API_AUTH_PUBLIC_PATHS, JWT_ALGORITHMS, JWT_EMAIL_CLAIM, JWT_LEEWAY_SECONDS,
     JWT_MIN_LENGTH, JWT_SECRET, JWT_USER_ID_CLAIM, JWT_WEAK,
 )
+from core.api_docs import doc_paths
 from core.error_handlers import _json_response
 from core.errors import ErrorCode
 from core.observability import bind
@@ -33,7 +34,7 @@ from core.ui_static import is_ui_path
 
 logger = logging.getLogger(__name__)
 
-DOC_PATHS = ("/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect")
+DOC_PATHS = doc_paths()                    # /docs, /redoc, /openapi.json, and the same under each UI address (/source/docs...)
 
 # Fixed, caller-safe wording: what is wrong with a token is logged, never echoed back.
 _MESSAGE_MISSING = "Sign in through ModelOS to use this service: a session token is required (Authorization: Bearer <token>)."
