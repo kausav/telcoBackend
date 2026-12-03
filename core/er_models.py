@@ -109,6 +109,8 @@ class ErBusinessRule(BaseModel):
     description: str = ""
     viaRelationship: str | None = Field(None, description="Id of a relationship that leads from this entity (the child) to its parent; "
                                                           "otherAttributeId is then an attribute of that parent")
+    sumOfAttributeIds: list[str] = Field(default_factory=list, max_length=ER_MAX_ATTRIBUTES,
+                                         description="When set, the rule is 'attribute = the sum of these attributes of the same entity' (op, value and factor are ignored)")
 
 
 class ErAttribute(BaseModel):
@@ -430,6 +432,17 @@ def validate_model(model: ErModel) -> list[ErIssue]:
             add("error", f"Business rule '{label}' names an attribute that is not in the model.", path, entity=rule.entityId or None)
             continue
         other = None
+        if rule.sumOfAttributeIds:
+            parts = [next((a for a in entity.attributes if a.id == pid), None) for pid in rule.sumOfAttributeIds]
+            if any(part is None for part in parts):
+                add("error", f"Business rule '{label}' adds up an attribute that is not in '{entity.name}'.", path, entity=entity.id, attribute=subject.id)
+            elif len(set(rule.sumOfAttributeIds)) != len(rule.sumOfAttributeIds):
+                add("error", f"Business rule '{label}' lists the same attribute twice in the sum.", path, entity=entity.id, attribute=subject.id)
+            elif any(part.id == subject.id for part in parts if part):
+                add("error", f"Business rule '{label}' makes '{subject.name}' equal to a sum that includes itself.", path, entity=entity.id, attribute=subject.id)
+            elif subject.isPrimaryKey or subject.id in keys or any(part.isPrimaryKey or part.id in keys for part in parts if part):
+                add("error", f"Business rule '{label}' involves a key; keys are generated unique and cannot carry a rule.", path, entity=entity.id, attribute=subject.id)
+            continue
         if rule.viaRelationship:
             via = next((r for r in model.relationships if r.id == rule.viaRelationship), None)
             ends = relationship_ends(via) if via else None

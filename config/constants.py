@@ -113,6 +113,7 @@ ER_MAX_RULES = 30                                 # business rules kept in one m
 ER_FANOUT_MAX = 1000                              # children one parent row may be given by a relationship's min/max
 ER_FANOUT_MAX_GROUPS = 20                         # parent values a relationship can give their own number of children
 ER_REPORT_SAMPLES = 5                             # offending rows quoted for each failed check in a data report
+ER_REPORT_ROWS = 100                              # offending rows a data report points at (by position) for each failed check
 ER_PROFILE_MAX_ROWS = 20_000                      # rows of an uploaded CSV / JSON collection read to profile its columns
 ER_PROFILE_MAX_VALUES = 12                        # most frequent values kept for a low-variety, non-sensitive column
 

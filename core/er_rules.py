@@ -20,7 +20,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from core.er_models import ErBusinessRule, ErEntity, ErIssue, ErModel, foreign_key_attribute_ids
+from config.runtime import ER_REPORT_ROWS
+from core.er_models import ErAttribute, ErBusinessRule, ErEntity, ErIssue, ErModel, foreign_key_attribute_ids
 
 
 class ErRuleCheck(BaseModel):
@@ -33,6 +34,9 @@ class ErRuleCheck(BaseModel):
     applied: bool = Field(True, description="False when the rule could not be applied to this model (the issues say why); it is then not counted against the data")
     category: str = Field("rules", description="'temporal' when the rule compares dates or times, else 'rules'")
     acrossRelationship: bool = Field(False, description="True when each row is compared with its parent row (the rule reaches across a relationship)")
+    entityId: str = ""
+    column: str = Field("", exclude=True, description="The column the rule is about (named in the data report, not part of the check)")
+    offending: list[int] = Field(default_factory=list, exclude=True, description="Positions (0-based) of the first rows that break the rule, for the data report")
     ok: bool
 
 
@@ -189,8 +193,8 @@ def enforce_rules(model: ErModel, rows: dict[str, list[dict[str, Any]]], familie
     for sweep in range(2):
         for rule in model.rules:
             entity = entities.get(rule.entityId)
-            if entity is None or rule.id in skipped or rule.viaRelationship:
-                continue                                                            # rules across a relationship: enforce_cross_rules
+            if entity is None or rule.id in skipped or rule.viaRelationship or rule.sumOfAttributeIds:
+                continue                                                            # across a relationship: enforce_cross_rules; a sum: enforce_sum_rules
             kind, subject, other, why = _resolve(rule, entity, families)
             if kind is None:
                 skipped.add(rule.id)
@@ -222,16 +226,20 @@ def check_rules(model: ErModel, rows: dict[str, list[dict[str, Any]]], families:
         entity = entities.get(rule.entityId)
         if entity is None:
             continue
+        if rule.sumOfAttributeIds:
+            out.append(_check_sum(rule, entity, rows, families, repaired))
+            continue
         if rule.viaRelationship:
             out.append(_check_cross(rule, entity, model, rows, families, repaired, crosslinks or {}, indexes))
             continue
         kind, subject, other, _why = _resolve(rule, entity, families)
         label = rule.name or describe(rule, entity)
         if kind is None:
-            out.append(ErRuleCheck(ruleId=rule.id, name=label, entity=entity.name, evaluated=0, violations=0, repaired=0, applied=False, ok=True))
+            out.append(ErRuleCheck(ruleId=rule.id, name=label, entity=entity.name, entityId=entity.id, evaluated=0, violations=0, repaired=0, applied=False, ok=True))
             continue
         evaluated = violations = 0
-        for row in rows.get(entity.id, []):
+        offending: list[int] = []
+        for position, row in enumerate(rows.get(entity.id, [])):
             left = _read(kind, row.get(subject))
             right = _right(kind, other, row)
             if left is None or right is None:
@@ -239,8 +247,10 @@ def check_rules(model: ErModel, rows: dict[str, list[dict[str, Any]]], families:
             evaluated += 1
             if not _holds(rule.op, left, right):
                 violations += 1
-        out.append(ErRuleCheck(ruleId=rule.id, name=label, entity=entity.name, evaluated=evaluated, violations=violations,
-                               repaired=(repaired or {}).get(rule.id, 0), category="temporal" if kind == "time" else "rules", ok=violations == 0))
+                if len(offending) < ER_REPORT_ROWS:
+                    offending.append(position)
+        out.append(ErRuleCheck(ruleId=rule.id, name=label, entity=entity.name, entityId=entity.id, column=subject, offending=offending, evaluated=evaluated,
+                               violations=violations, repaired=(repaired or {}).get(rule.id, 0), category="temporal" if kind == "time" else "rules", ok=violations == 0))
     return out
 
 
@@ -291,13 +301,14 @@ def _check_cross(rule: ErBusinessRule, entity: ErEntity, model: ErModel, rows: d
     resolved = _resolve_cross(rule, model, families, crosslinks)
     parent_name = next((e.name for e in model.entities if e.id == (crosslinks.get(rule.viaRelationship or "").parent_entity if crosslinks.get(rule.viaRelationship or "") else "")), "")
     if isinstance(resolved, str):
-        return ErRuleCheck(ruleId=rule.id, name=rule.name or f"{entity.name}: rule across a relationship", entity=entity.name, evaluated=0, violations=0, repaired=0,
-                           applied=False, acrossRelationship=True, ok=True)
+        return ErRuleCheck(ruleId=rule.id, name=rule.name or f"{entity.name}: rule across a relationship", entity=entity.name, entityId=entity.id, evaluated=0, violations=0,
+                           repaired=0, applied=False, acrossRelationship=True, ok=True)
     kind, subject, parent_column, link, factor = resolved
     label = rule.name or f"{subject} {rule.op} {parent_name}.{parent_column}" + ("" if factor == 1 else f" x {factor:g}")
     index = _parent_index(link, rows, cache)
     evaluated = violations = 0
-    for row in rows.get(entity.id, []):
+    offending: list[int] = []
+    for position, row in enumerate(rows.get(entity.id, [])):
         left = _read(kind, row.get(subject))
         right = _parent_value(kind, factor, index.get(row.get(link.child_column)), parent_column)
         if left is None or right is None:
@@ -305,8 +316,10 @@ def _check_cross(rule: ErBusinessRule, entity: ErEntity, model: ErModel, rows: d
         evaluated += 1
         if not _holds(rule.op, left, right):
             violations += 1
-    return ErRuleCheck(ruleId=rule.id, name=label, entity=entity.name, evaluated=evaluated, violations=violations, repaired=(repaired or {}).get(rule.id, 0),
-                       category="temporal" if kind == "time" else "rules", acrossRelationship=True, ok=violations == 0)
+            if len(offending) < ER_REPORT_ROWS:
+                offending.append(position)
+    return ErRuleCheck(ruleId=rule.id, name=label, entity=entity.name, entityId=entity.id, column=subject, offending=offending, evaluated=evaluated, violations=violations,
+                       repaired=(repaired or {}).get(rule.id, 0), category="temporal" if kind == "time" else "rules", acrossRelationship=True, ok=violations == 0)
 
 
 def _step(kind: str, family: str, original: Any) -> Any:
@@ -411,3 +424,83 @@ def enforce_cross_rules(model: ErModel, rows: dict[str, list[dict[str, Any]]], f
             for rule, _op, _right in broken:
                 repaired[rule.id] = repaired.get(rule.id, 0) + 1
     return repaired, issues
+
+
+
+# ----------------------------------------------------------------------------------------------------------------------------------
+# Derived values: attribute = the sum of other attributes of the same entity
+# ----------------------------------------------------------------------------------------------------------------------------------
+
+def _resolve_sum(rule: ErBusinessRule, entity: ErEntity, families: dict[str, str]) -> tuple[ErAttribute, list[ErAttribute], str] | str:
+    """(total attribute, its parts, family of the total), or why the rule cannot be applied."""
+    by_id = {a.id: a for a in entity.attributes}
+    total = by_id.get(rule.attributeId)
+    parts = [by_id.get(pid) for pid in rule.sumOfAttributeIds]
+    if total is None or any(p is None for p in parts) or not parts:
+        return "an attribute it names is not in the entity"
+    if any(_family(families.get(a.id, "string")) != "number" for a in (total, *parts) if a is not None):
+        return "a sum needs numbers"
+    return total, [p for p in parts if p is not None], families.get(total.id, "decimal")
+
+
+def _sum_of(parts: list[ErAttribute], row: dict[str, Any], family: str) -> float | int | None:
+    values = [_number(row.get(p.name)) for p in parts]
+    if all(v is None for v in values):
+        return None                                                              # every part is empty: nothing to add up
+    total = sum(v for v in values if v is not None)
+    return int(round(total)) if family == "integer" else round(total, 2)
+
+
+def enforce_sum_rules(model: ErModel, rows: dict[str, list[dict[str, Any]]], families: dict[str, str]) -> tuple[dict[str, int], list[ErIssue]]:
+    """Set each total to the sum of its parts (never the other way round). Run after every other rule, because those can move a part."""
+    repaired: dict[str, int] = {}
+    issues: list[ErIssue] = []
+    entities = {e.id: e for e in model.entities}
+    keys = foreign_key_attribute_ids(model)
+    for rule in model.rules:
+        if not rule.sumOfAttributeIds:
+            continue
+        entity = entities.get(rule.entityId)
+        if entity is None:
+            continue
+        resolved = _resolve_sum(rule, entity, families)
+        if isinstance(resolved, str):
+            issues.append(ErIssue(severity="warning", message=f"Business rule '{rule.name or rule.id}' was not applied: {resolved}.", entityId=entity.id))
+            continue
+        total, parts, family = resolved
+        if total.isPrimaryKey or total.id in keys:
+            continue
+        for row in rows.get(entity.id, []):
+            wanted = _sum_of(parts, row, family)
+            if wanted is None:
+                continue
+            current = _number(row.get(total.name))
+            if current is None or abs(current - wanted) > _SUM_TOLERANCE:
+                row[total.name] = wanted
+                repaired[rule.id] = repaired.get(rule.id, 0) + 1
+    return repaired, issues
+
+
+_SUM_TOLERANCE = 0.005
+
+
+def _check_sum(rule: ErBusinessRule, entity: ErEntity, rows: dict[str, list[dict[str, Any]]], families: dict[str, str], repaired: dict[str, int] | None) -> ErRuleCheck:
+    resolved = _resolve_sum(rule, entity, families)
+    if isinstance(resolved, str):
+        return ErRuleCheck(ruleId=rule.id, name=rule.name or f"{entity.name}: a sum", entity=entity.name, entityId=entity.id, evaluated=0, violations=0, repaired=0, applied=False, ok=True)
+    total, parts, family = resolved
+    label = rule.name or f"{total.name} = {' + '.join(p.name for p in parts)}"
+    evaluated = violations = 0
+    offending: list[int] = []
+    for position, row in enumerate(rows.get(entity.id, [])):
+        wanted = _sum_of(parts, row, family)
+        current = _number(row.get(total.name))
+        if wanted is None or current is None:
+            continue
+        evaluated += 1
+        if abs(current - wanted) > _SUM_TOLERANCE:
+            violations += 1
+            if len(offending) < ER_REPORT_ROWS:
+                offending.append(position)
+    return ErRuleCheck(ruleId=rule.id, name=label, entity=entity.name, entityId=entity.id, column=total.name, offending=offending, evaluated=evaluated, violations=violations,
+                       repaired=(repaired or {}).get(rule.id, 0), category="rules", ok=violations == 0)

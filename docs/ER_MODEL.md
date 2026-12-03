@@ -9,6 +9,8 @@ then generates data for the model.
 | `POST /er/generate` | Drafts a model from scenarios, from uploaded files, or from both. Nothing is stored. |
 | `POST /er/validate` | Checks a model a person has edited (entities, relationships, business rules). No LLM call. |
 | `POST /er/generate-data` | Rows for every entity of a model, foreign keys drawn from real parent rows, business rules enforced. |
+| `POST /er/check-data` | Scores any set of tables against a model: foreign keys, keys, children per parent, business rules, date order. No LLM call. |
+| `GET /er/self-check` | Controlled experiments on the generator (exact counts, hierarchy, counts that depend on a parent attribute, date order, repeatability). |
 | `POST /er/sample` | Example upload files (CSV / JSON / SQL) made from a catalog scenario, to show what can be uploaded. |
 
 All need the API token like every other route.
@@ -133,11 +135,59 @@ How a request is served:
 Same model + `seed` + `asOf` gives the same rows. Every column has its own random stream, so editing one attribute does not reshuffle the others.
 Dates are relative to `asOf` (the current time when absent), so keep `asOf` too if a dataset must be reproduced later.
 
-Reply: `tables` (`entityId`, `entityName`, `columns`, `rowCount`, `rows` as objects keyed by column name), `check`, `rules` (the rule used for every
+**How many children each parent gets.** By default a child table's rows are spread over its parents unevenly (every parent gets one when there are enough children,
+a few get many). To control it, set on a one-to-many (or many-to-one) relationship:
+
+```json
+{ "id": "rel_1", "fromEntity": "customer", "toEntity": "subscription", "cardinality": "one_to_many", "fromAttribute": "customer_id", "toAttribute": "customer_id",
+  "minChildren": 1, "maxChildren": 1,
+  "fanOutBy": "<id of customer.plan_kind>",
+  "fanOutGroups": [ { "value": "prepaid", "minChildren": 1, "maxChildren": 1 }, { "value": "postpaid", "minChildren": 2, "maxChildren": 4 } ] }
+```
+
+`minChildren` and `maxChildren` go together (the same number means exactly that many; both ends included). `fanOutBy` is an attribute of the **parent** (not a key)
+and `fanOutGroups` give a parent with that value its own range; a parent whose value matches no group uses `minChildren` / `maxChildren` (exactly one child when
+only groups are given). The child entity's row count is then the **sum over its parents**, so a `rowCounts` entry for it is ignored (and said so in `issues`), and the
+same applies down a chain (100 customers, 1-3 subscriptions each, 1 SIM per subscription, 10-20 usage rows per SIM). The numbers are drawn from the seed. If a chain would
+exceed `ER_DATA_MAX_ROWS_PER_ENTITY` / `ER_DATA_MAX_TOTAL_ROWS` the request is refused with `422` before any rows are made. It does not apply to one-to-one links, to
+a self-reference, or to a child that already has another driving link (a warning says which is used). `/er/validate` rejects a half-set range, `min` above `max`, a
+group-by attribute that is not in the parent or is a key, and a group with no value.
+
+**Rules across a relationship.** A business rule with `viaRelationship` (a relationship id that leads from the rule's entity, the child, to its parent) compares each
+row with the parent row its foreign key names: `{ "entityId": "sim", "attributeId": "activation_date", "op": ">=", "viaRelationship": "rel_sub_sim", "otherAttributeId": "start_date" }`
+is "a SIM is activated on or after its subscription starts". Two rules on the same attribute make a window ("usage on or after the start" and "on or before the end"):
+a repaired value is drawn inside the window, not pushed to one edge, and a row whose window is empty (the parent's end before its start) is left as it is and reported.
+One hop only; a rule with the parent's grandparent is not supported. Rules across a relationship are reported under `temporal` when they compare dates or times.
+
+**Derived totals.** A rule with `sumOfAttributeIds` is "attribute = the sum of these attributes of the same entity": `{ "entityId": "invoice", "attributeId": "total_amount", "op": "=", "sumOfAttributeIds": ["base_amount", "addon_amount", "tax_amount"] }`.
+The total is computed from the parts (an empty part counts as zero; a row whose parts are all empty keeps its total), never the other way round, and it is set last, after every other rule. `op`, `value` and `factor` are ignored.
+All of the attributes must be numbers and none may be a key; `/er/validate` rejects a total that includes itself.
+
+Reply: `tables` (`entityId`, `entityName`, `columns`, `rowCount`, `rows` as objects keyed by column name), `check`, `report` (the scorecard below), `rules` (the rule used for every
 attribute and where it came from: `inferred`, `ai` or `user`), `issues`, `seed`, `asOf`, `totalRows`, `rulesFrom`, `scenariosUsed` (catalog scenarios given to the LLM) and `profileUsed` (attributes that followed the uploaded data).
 
 Errors: `422` the model has errors (listed under `detail.issues`), a row count is out of bounds or names an entity that is not in the model, or
 a required foreign key has a parent with no rows. Nothing needs a database or an API key unless `useLlm` is set (and then only for the rules).
+
+## The data report (`report`, and `POST /er/check-data`)
+
+`POST /er/generate-data` returns `report`, and `POST /er/check-data` returns the same report for tables you send (`{ "model": {...}, "rows": { "<entity id>": [ { "column": value } ] } }`, the shape of
+`tables[].rows`). It is measured from the rows, and every check comes from the model, so a new relationship or rule is checked with no configuration.
+
+| Category | What is checked | Counts |
+|---|---|---|
+| `referential` | every foreign-key value has a parent row (orphans) | foreign-key values |
+| `keys` | a primary key or unique column does not repeat; a composite key's combination does not repeat; a required value is never empty | values / rows |
+| `cardinality` | a one-to-one link has at most one child; where a relationship sets a number of children per parent, every parent is inside its range (per group too). With no range set, the spread (fewest, average, most) is reported as `info` and nothing is judged. A many-to-many link with no junction is `skipped` | parent rows |
+| `rules` | business rules of one entity, or across a relationship | rows |
+| `temporal` | the same, for rules that compare dates or times | rows |
+
+Each `checks[]` item has `status` (`pass`, `fail`, `info`, `skipped`), what was `evaluated`, how many `violations`, a `detail` and up to `ER_REPORT_SAMPLES` offending rows in words. It also says where to look: `entityId` and `rows` (`[{ row, column }]`: the first `ER_REPORT_ROWS` offending rows by 0-based position in that entity's rows, and the column to blame when there is one), `relationshipId` and `ruleId`, so a client can open the rows or the part of the model the check is about. For people who do not know database words, each check also carries `headline` (the result as one plain sentence: "2 Devices point to a Contract that does not exist") and, when it failed, `advice` (what it means). The category labels are plain too: "Links between tables", "No repeats or blanks", "Number of linked records", "Your rules", "Dates in order". Each category has a
+`passRate` (the share of what was evaluated that passed; `null` when nothing was evaluated). There is no single overall number on purpose: it hides which kind of problem there is.
+`report.ok` is false when any check failed. `check` (orphans, repeated keys, empty values, rules) is unchanged and still returned.
+
+`GET /er/self-check` runs built-in experiments that ask for something exact and count what comes back, independently of the report: 100 parents with exactly 2 children each give 200 children;
+a hierarchy with 1-3 / 1 / 10-20 children per level stays inside the ranges that follow; counts depend on a parent attribute; a child's date lies inside its parent's lifetime; a total equals the sum of its parts; the same seed repeats.
 
 ## `POST /er/sample`
 

@@ -8,6 +8,7 @@ built-in models (named Account, Contract, Device and Event, because the point is
   hierarchy            1-3 children, exactly 1 grandchild each, 10-20 great-grandchildren each  ->  counts inside the ranges that follow, no orphans
   depends on parent    children per parent differ by a parent attribute (one group gets 1, another 2-4)
   date order           a child's date lies inside its parent's lifetime (a rule across a relationship)
+  derived total        a total equals the sum of its parts in every row
   repeatable           the same seed gives the same rows
 
 Nothing here calls the LLM or touches a database; it runs in well under a second and returns what it expected and what it found for each experiment.
@@ -131,6 +132,25 @@ def _date_order() -> ErSelfCheckItem:
                            found=f"{outside} of {len(devices)} devices outside", ok=ok)
 
 
+def _derived_total() -> ErSelfCheckItem:
+    model = ErModel.model_validate({
+        "name": "self-check totals",
+        "entities": [{"id": "inv", "name": "Invoice", "attributes": [_attr("inv_id", "invoice_id", "integer", pk=True), _attr("inv_base", "base_amount", "decimal"),
+                                                                     _attr("inv_extra", "extra_amount", "decimal"), _attr("inv_tax", "tax_amount", "decimal"), _attr("inv_total", "total_amount", "decimal")]}],
+        "rules": [{"id": "rule_total", "name": "Total is base + extra + tax", "entityId": "inv", "attributeId": "inv_total", "op": "=",
+                   "sumOfAttributeIds": ["inv_base", "inv_extra", "inv_tax"]}],
+    })
+    result = generate_data(ErDataRequest(model=model, rowCounts={"inv": 150}, seed=6, nullRate=0.05))
+    rows = _rows(result, "Invoice")
+    wrong = 0
+    for r in rows:
+        parts = [r[k] for k in ("base_amount", "extra_amount", "tax_amount")]
+        if r["total_amount"] is not None and any(p is not None for p in parts) and abs(r["total_amount"] - sum(p or 0 for p in parts)) > 0.005:
+            wrong += 1
+    return ErSelfCheckItem(id="derived-total", name="A total equals the sum of its parts", expected="0 invoices where total differs from base + extra + tax",
+                           found=f"{wrong} of {len(rows)} invoices differ", ok=wrong == 0 and result.report is not None and result.report.ok)
+
+
 def _repeatable() -> ErSelfCheckItem:
     request = ErDataRequest(model=_model({"minChildren": 1, "maxChildren": 3}), rowCounts={"acc": 40}, seed=5, asOf="2026-01-01T00:00:00Z")
     first, second = generate_data(request), generate_data(request)
@@ -141,7 +161,7 @@ def _repeatable() -> ErSelfCheckItem:
 def run_selfcheck() -> ErSelfCheckResponse:
     started = time.perf_counter()
     checks: list[ErSelfCheckItem] = []
-    for experiment in (_exact_children, _hierarchy, _depends_on_parent, _date_order, _repeatable):
+    for experiment in (_exact_children, _hierarchy, _depends_on_parent, _date_order, _derived_total, _repeatable):
         try:
             checks.append(experiment())
         except Exception as exc:                                                  # noqa: BLE001 - a crashed experiment is a failed one, with the reason

@@ -53,7 +53,7 @@ from config.runtime import (
 from core.er_fanout import FanOut, plan_children, plan_fanouts
 from core.er_models import ErAttribute, ErEntity, ErIssue, ErModel, ErRelationship, has_errors, slug, validate_model
 from core.er_report import ErDataReport, build_report
-from core.er_rules import CrossLink, ErRuleCheck, check_rules, enforce_cross_rules, enforce_rules
+from core.er_rules import CrossLink, ErRuleCheck, check_rules, enforce_cross_rules, enforce_rules, enforce_sum_rules
 from synth.clock import parse_as_of
 
 logger = logging.getLogger(__name__)
@@ -923,9 +923,11 @@ def generate_data(request: ErDataRequest, client_factory: Callable[[], Any] | No
     repaired, cross_issues = enforce_cross_rules(model, rows, families, seed, crosslinks)
     own_repaired, rule_issues = enforce_rules(model, rows, families, seed)
     again, _ignored = enforce_cross_rules(model, rows, families, seed, crosslinks)
-    for rule_id, number in (*own_repaired.items(), *again.items()):
+    # A total that is the sum of its parts goes last: every other rule may have moved a part.
+    summed, sum_issues = enforce_sum_rules(model, rows, families)
+    for rule_id, number in (*own_repaired.items(), *again.items(), *summed.items()):
         repaired[rule_id] = repaired.get(rule_id, 0) + number
-    issues += cross_issues + rule_issues
+    issues += cross_issues + rule_issues + sum_issues
 
     tables = [ErTable(
         entityId=e.id, entityName=e.name, rowCount=len(rows[e.id]), rows=rows[e.id],
